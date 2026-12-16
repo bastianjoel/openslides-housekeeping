@@ -184,69 +184,25 @@ are kept for 30 days. Use `--no-cache` for a single run against fresh data.
 
 ## TUI
 
-Run `openslides-housekeeping` (no arguments). Four panes, switchable with
-`1`/`2`/`3`/`4`, `tab`/`shift+tab`:
+Run `openslides-housekeeping` (requires an interactive terminal; non-TTY invocations exit with a message pointing to the CLI subcommands). Four panes, switchable with `1`/`2`/`3`/`4`, `tab`/`shift+tab`, or mouse click, with a dedicated status/key-hint footer:
 
-- **PRs** — update PRs with check status.
-  `j/k` select, `enter` expand or collapse the details — commit
-  range from base to head with the head commit's date, the PR URL and the
-  per-check breakdown (which checks are still running or failed, worst
-  first; tagged required/optional when the branch protection is visible)
-  —, `space` marks a PR for bulk merging (●), `m` merges the marked
-  PRs one after another (or the single selected PR when nothing is
-  marked; with confirmation, only when the required checks passed —
-  blocked PRs are listed as skipped), `x` clears the marks, `o` open in
-  browser, `r` refresh manually. The footer shows when the list was last updated.
-- **Pins** — all configured branches with per-branch ✓/✗ status and a
-  detail report of every pin. Branches without commits for more than three
-  months are listed under a `STALE` category. Navigation is two-level:
-  `j/k` walks the branch list, `enter` opens the pin details of that
-  branch where `j/k` moves between the pins, and `esc` returns
-  to the branch list. `o` opens (or updates) the update PR for exactly the
-  selected pin's repository — pushed to your fork, with confirmation and a
-  skip reason when the branch does not exist in that repo —, `p` plans the
-  openslides-go update PRs for **all** repos of the branch in one go
-  (skipping repos that are up to date or lack the branch), `c` rechecks
-  the selected branch,
-  `a` rechecks all and `r` reloads the branch list (picks up branches
-  created after startup). Checks run on the initial load and then only
-  manually;
-  the footer shows the time of the last report. Non-blocking observations
-  (e.g. openslides-go tracking an older meta commit while the services
-  agree) are listed as ⚠ warnings and do not count as issues. Lagging
-  services that already have an open update PR show a ◷ clock with the PR
-  number in front of their name instead of ✗, with the PR URL listed
-  below it (useful when opening a browser does not work). Every pin shows
-  the committer date of its pinned commit next to the hash.
-- **Sync** — form for branch + optional go/meta targets. `p` builds the
-  plan, `d` toggles dry-run, `c` toggles combined go+meta PRs (one PR per
-  repo that lags on both pins), `x` executes (with confirmation), `i` edits a
-  field, `v` toggles verbose logging (every git/go command and its output
-  appears in the progress log — useful for long syncs).
-- **Feature Update** — all `feature/*` branches of the main repo **and its
-  submodule repos** (e.g. `feature/vote` in openslides-client) with their
-  ahead/behind state relative to `main`, tagged with their repo and grouped
-  by branch name. Stale branches (no commits for `stale_after`, default
-  90 days) stay hidden so they do not clutter the list or sneak into
-  "update all"; `s` reveals them. `j/k` select, `x` updates the selected
-  branch and `u` all visible branches behind, each with confirmation: the
-  tool merges `main` into the branch locally (in a throwaway clone), opens
-  (or reuses) the fork PR — assigned to you — waits for the required CI
-  checks of the branch's merge commit (non-required checks may fail), asks
-  once more and only then pushes the merge commit to the org
-  feature branch (fast-forward only — no force). Trivial conflicts resolve
-  on their own: a meta submodule pin keeps the feature side (aligning pins
-  is the sync's job) and generated files are regenerated from it in
-  openslides-go. Manual conflicts, red CI or a declined confirmation stop
-  the update before anything is written to the org repo. `r` refreshes the
-  list, `o` opens the PR of the last result, `v` toggles the log.
-- **SSH passphrases** — when a sync step needs to push over SSH and your
-  key is passphrase-protected, the TUI shows a passphrase prompt inline
-  (type it in, `enter` confirms, `esc` cancels). No agent required.
+- **1 PRs** — update PRs with summary counts (`open · ready · running · failed`) and check status.
+  `j/k` (or `g/G`, `ctrl+u/ctrl+d`) select, `enter`/`l`/`→` expand and `h`/`←` collapse the details — author, head branch, draft state, commit range, PR URL, and per-check breakdown (running/failed first, tagged required/optional when branch protection is visible) — `/` live filter, `f` status filter (`All`/`Ready`/`Failed`/`Running`), `space` marks a PR (`●`), `A` marks/unmarks all mergeable (green) PRs, `x` clears marks, `m` merges marked PRs (or the selected PR; blocked PRs are skipped), `R` reruns failed workflows, `o` opens in browser, `r` refreshes.
+- **2 Pins** — configured branches with per-branch ✓/✗ status, summary strip, and a scrollable detail view of every pin.
+  On terminals ≥ 84 columns wide both panes sit side by side; narrower terminals collapse cleanly into a single-pane drill-down. `j/k` navigates, `enter`/`l`/`→` moves into pin details and `h`/`←`/`esc` returns to the branch list, `/` filters branches, `f` cycles `All`/`Issues`/`Active`, `s` toggles the `STALE` category, `space` marks individual pins (`x` clears), `p` opens (or updates) a PR for the selected pin (or branch from the list), `P` plans PRs for all/marked lagging pins of the branch, `o` opens an in-flight `◷` PR in the browser, `S` jumps directly to the **Sync** tab prefilled with the selected branch, `c` rechecks the branch, `a` rechecks all, `r` reloads the branch list.
+- **3 Sync** — form with full cursor editing and bracketed paste for branch + optional go/meta targets (`i`/`enter` to edit, `tab`/`enter` next field, `esc` done), plus Dry-run (`d`) and Combined go+meta (`c`) toggles. `p` computes the plan (showing both go and meta SHAs for combined PRs), `x` executes (with confirmation), and `PgUp`/`PgDn`/mouse wheel scroll the plan, results, and log output.
+- **4 Features** — `feature/*` branches of the main repo and its submodules with ahead/behind state relative to `main`, relative commit age, summary strip, `/` live filter, and `f` (`All`/`Behind`). Stale branches (default 90 days) stay hidden by default; `s` toggles them. `space` marks branches (`x` clears), `u` updates marked branches (or the selected branch) and `U` updates all visible behind branches, `o` opens the PR of the latest result in the browser, `r` refreshes.
+- **Activity Log** — `v` toggles the bottom activity drawer (API requests, actions, and sync/feature progress); `V` focuses it so `j/k`, `g/G`, `PgUp`/`PgDn`, and mouse wheel scroll through history, `f` filters (`all`/`actions`/`api`/`errors`), and `c` clears it.
+- **Confirmation dialogs & SSH passphrases** — destructive actions (merging PRs, live syncs, pushing to org branches) default focus to **Cancel** (`Tab`/`←`/`→` switches buttons, `Enter` activates focused button, `y` confirms, `n`/`Esc` cancels). SSH passphrase prompts appear inline with masked input and bracketed paste support.
 
-Global keys: `?` help, `q`/`esc` quit, `ctrl+c` quit. The UI needs at
-least 48×8 columns; below that it asks for a resize instead of rendering
-a cramped layout.
+Global keys: `1-4`/`tab`/`shift+tab` switch tabs, `v`/`V` toggle/focus Activity Log, `?` scrollable help overlay, `esc` back/clear filter/close overlay, `q`/`ctrl+c` quit. Mouse clicks (tabs, panes, PR rows) and scroll wheel are supported where the terminal provides them.
+
+### Terminal Compatibility
+
+- **Required**: Interactive TTY, UTF-8 locale, minimum grid **48×8** (below that, a resize hint is shown; below 84 columns Pins switches to single-pane drill-down).
+- **Color & Accessibility**: Automatically adapts to dark and light terminal backgrounds, degrades cleanly on 16-color terminals, and respects `NO_COLOR` and `TERM=dumb` (all states pair symbols with labels and bold/reverse emphasis).
+- **Enhanced (optional)**: Mouse cell motion, bracketed paste, alternate screen, window title, and terminal progress indicator (OSC 9;4).
+- **Limitations**: BiDi / right-to-left (RTL) text layout depends on the terminal emulator; the application does not reorder RTL strings internally.
 
 ## Configuration
 

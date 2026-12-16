@@ -1,26 +1,29 @@
 package tui
 
 import (
-	"context"
 	"fmt"
 	"strings"
 
+	"charm.land/bubbles/v2/key"
+	"charm.land/bubbles/v2/textinput"
+	"charm.land/bubbles/v2/viewport"
 	"charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 
 	"github.com/OpenSlides/openslides-housekeeping/internal/ghserv"
 	"github.com/OpenSlides/openslides-housekeeping/internal/housekeeping"
 )
 
-type syncTab struct {
-	ui *UI
+const syncSplitBreakpoint = 120
 
-	branchInput string
-	goInput     string
-	metaInput   string
-	focus       int // 0: branch, 1: go target, 2: meta target
-	insert      bool
-	dryRun      bool
-	combined    bool // one PR per repo updating go + meta together
+type syncTab struct {
+	deps Deps
+
+	inputs   [3]textinput.Model // 0: branch, 1: go target, 2: meta target
+	focus    int                // 0..2 inputs, 3: dryRun toggle, 4: combined toggle
+	insert   bool
+	dryRun   bool
+	combined bool
 
 	planLoading bool
 	plan        *housekeeping.SyncPlan
@@ -29,36 +32,97 @@ type syncTab struct {
 	running bool
 	logs    []string
 	results []housekeeping.SyncResult
+	vp      viewport.Model
 }
 
-func newSyncTab(ui *UI) *syncTab {
-	return &syncTab{ui: ui}
+func newSyncTab(deps Deps) *syncTab {
+	makeInput := func(placeholder string) textinput.Model {
+		ti := textinput.New()
+		ti.Prompt = ""
+		ti.Placeholder = placeholder
+		ti.CharLimit = 120
+		return ti
+	}
+	vp := viewport.New()
+	vp.MouseWheelEnabled = true
+	return &syncTab{
+		deps: deps,
+		inputs: [3]textinput.Model{
+			makeInput("e.g. main, feature/…"),
+			makeInput("auto: lib/openslides-go / branch head"),
+			makeInput("auto: majority pin"),
+		},
+		vp: vp,
+	}
 }
 
-type syncPlanMsg struct {
-	plan *housekeeping.SyncPlan
-	err  error
-}
-
-type syncLogMsg string
-
-type syncDoneMsg struct {
-	results []housekeeping.SyncResult
-	err     error
-}
+type (
+	syncPlanMsg struct {
+		plan *housekeeping.SyncPlan
+		err  error
+	}
+	syncLogMsg  string
+	syncDoneMsg struct {
+		results []housekeeping.SyncResult
+		err     error
+	}
+	syncStreamMsg struct {
+		ch    <-chan tea.Msg
+		inner tea.Msg
+	}
+	syncActionCancelledMsg struct{}
+)
 
 func (t *syncTab) Name() string { return "Sync" }
 
-func (t *syncTab) Help() string {
-	if t.insert {
-		return "type: edit · tab/enter: next field · esc: done"
-	}
-	return "i: edit · j/k: field · p: plan · x: execute · d: dry-run(" + onOff(t.dryRun) + ") · c: combined(" + onOff(t.combined) + ") · v: log(" + onOff(t.ui.Log.open) + ")"
-}
-
 func (t *syncTab) InterceptsKeys() bool { return t.insert }
 
-func (t *syncTab) ConsumesEsc() bool { return false }
+func (t *syncTab) ConsumesEsc() bool { return t.insert }
+
+func (t *syncTab) SpinnerActive() bool { return t.planLoading || t.running }
+
+func (t *syncTab) FooterBindings() []key.Binding {
+	if t.insert {
+		return []key.Binding{
+			key.NewBinding(key.WithHelp("type/paste", "edit")),
+			key.NewBinding(key.WithHelp("tab/enter", "next field")),
+			key.NewBinding(key.WithHelp("esc", "done")),
+		}
+	}
+	return []key.Binding{
+		key.NewBinding(key.WithHelp("j/k", "field")),
+		syncKeys.Edit,
+		syncKeys.Plan,
+		syncKeys.Execute,
+		key.NewBinding(key.WithHelp("d", "dry-run("+onOff(t.dryRun)+")")),
+		key.NewBinding(key.WithHelp("c", "combined("+onOff(t.combined)+")")),
+		globalKeys.ToggleLog,
+	}
+}
+
+func (t *syncTab) HelpSections() []helpSection {
+	return []helpSection{
+		{
+			Title: "Sync Form",
+			Bindings: []key.Binding{
+				key.NewBinding(key.WithHelp("j/k / tab", "move between fields & options")),
+				syncKeys.Edit,
+				key.NewBinding(key.WithHelp("space", "toggle focused option")),
+				key.NewBinding(key.WithHelp("esc", "finish editing field")),
+			},
+		},
+		{
+			Title: "Sync Actions",
+			Bindings: []key.Binding{
+				syncKeys.Plan,
+				syncKeys.Execute,
+				syncKeys.DryRun,
+				syncKeys.Combined,
+				navKeys.PageDown,
+			},
+		},
+	}
+}
 
 func (t *syncTab) InfoLabel() string {
 	switch {
@@ -66,59 +130,88 @@ func (t *syncTab) InfoLabel() string {
 		return "sync running…"
 	case t.planLoading:
 		return "planning…"
+	case t.plan != nil:
+		return fmt.Sprintf("%d/%d actionable", len(t.plan.Actionable()), len(t.plan.Items))
 	}
 	return ""
 }
-
-func (t *syncTab) SpinnerActive() bool { return t.planLoading || t.running }
 
 func (t *syncTab) Init() tea.Cmd { return nil }
 
 func (t *syncTab) OnEnter() tea.Cmd { return nil }
 
-// SetBranch prefills the branch field (used when switching from Pins).
+// SetBranch prefills the branch field (e.g., when jumping from Pins).
 func (t *syncTab) SetBranch(branch string) {
-	if branch != "" {
-		t.branchInput = branch
+	branch = strings.TrimSpace(branch)
+	if branch == "" {
+		return
+	}
+	if t.inputs[0].Value() != branch {
+		t.inputs[0].SetValue(branch)
+		t.plan = nil
+		t.planErr = ""
+		t.results = nil
+		t.logs = nil
 	}
 }
 
 func (t *syncTab) request() housekeeping.SyncRequest {
 	return housekeeping.SyncRequest{
-		Branch:     strings.TrimSpace(t.branchInput),
-		GoTarget:   strings.TrimSpace(t.goInput),
-		MetaTarget: strings.TrimSpace(t.metaInput),
+		Branch:     strings.TrimSpace(t.inputs[0].Value()),
+		GoTarget:   strings.TrimSpace(t.inputs[1].Value()),
+		MetaTarget: strings.TrimSpace(t.inputs[2].Value()),
 		Combined:   t.combined,
 	}
 }
 
-func (t *syncTab) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+func (t *syncTab) startEdit() tea.Cmd {
+	if t.focus < 0 || t.focus > 2 {
+		return nil
+	}
+	t.insert = true
+	return t.inputs[t.focus].Focus()
+}
+
+func (t *syncTab) stopEdit() {
+	t.insert = false
+	for i := range t.inputs {
+		t.inputs[i].Blur()
+	}
+}
+
+func (t *syncTab) Update(msg tea.Msg, verbose bool) (Tab, tea.Cmd) {
 	switch msg := msg.(type) {
+	case syncStreamMsg:
+		nextCmd := streamChanCmd(msg.ch, func(m tea.Msg) tea.Msg {
+			return syncStreamMsg{ch: msg.ch, inner: m}
+		}, nil)
+		_, innerCmd := t.Update(msg.inner, verbose)
+		return t, tea.Batch(innerCmd, nextCmd)
+
 	case syncPlanMsg:
 		t.planLoading = false
 		if msg.err != nil {
 			t.plan = nil
 			t.planErr = msg.err.Error()
-			t.ui.SetStatus("plan failed: "+msg.err.Error(), true)
-			return nil, nil
+			return t, setStatusCmd("plan failed: "+msg.err.Error(), true)
 		}
 		t.plan = msg.plan
 		t.planErr = ""
 		t.results = nil
 		t.logs = nil
-		t.ui.SetStatus(fmt.Sprintf("plan for %s: %d actionable item%s of %d",
+		t.vp.GotoTop()
+		return t, setStatusCmd(fmt.Sprintf("plan for %s: %d actionable item%s of %d",
 			msg.plan.Branch, len(msg.plan.Actionable()), plural(len(msg.plan.Actionable())), len(msg.plan.Items)), false)
-		return nil, nil
 
 	case syncLogMsg:
 		t.logs = append(t.logs, string(msg))
-		return nil, nil
+		t.vp.GotoBottom()
+		return t, nil
 
 	case syncDoneMsg:
 		t.running = false
 		if msg.err != nil {
-			t.ui.SetStatus("sync failed: "+msg.err.Error(), true)
-			return nil, nil
+			return t, setStatusCmd("sync failed: "+msg.err.Error(), true)
 		}
 		t.results = msg.results
 		ok := 0
@@ -127,274 +220,400 @@ func (t *syncTab) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				ok++
 			}
 		}
-		t.ui.SetStatus(fmt.Sprintf("sync done: %d/%d ok", ok, len(msg.results)), false)
-		return nil, nil
+		var mutateCmd tea.Cmd
+		if !t.dryRun && ok > 0 {
+			mutateCmd = dataMutatedCmd(true, true)
+		}
+		return t, tea.Batch(
+			setStatusCmd(fmt.Sprintf("sync done: %d/%d ok", ok, len(msg.results)), ok != len(msg.results)),
+			mutateCmd,
+		)
+
+	case syncActionCancelledMsg:
+		t.running = false
+		return t, nil
+
+	case tea.PasteMsg:
+		if t.insert && t.focus >= 0 && t.focus <= 2 {
+			var cmd tea.Cmd
+			t.inputs[t.focus], cmd = t.inputs[t.focus].Update(msg)
+			return t, cmd
+		}
+		return t, nil
+
+	case tea.MouseWheelMsg:
+		var cmd tea.Cmd
+		t.vp, cmd = t.vp.Update(msg)
+		return t, cmd
 
 	case tea.KeyPressMsg:
 		if t.insert {
 			return t.updateInsert(msg)
 		}
-		switch msg.String() {
-		case "j", "down", "tab":
-			if t.focus < 2 {
+		switch {
+		case key.Matches(msg, navKeys.Down), msg.String() == "tab":
+			if t.focus < 4 {
 				t.focus++
 			}
-			return nil, nil
-		case "k", "up", "shift+tab":
+			return t, nil
+		case key.Matches(msg, navKeys.Up), msg.String() == "shift+tab":
 			if t.focus > 0 {
 				t.focus--
 			}
-			return nil, nil
-		case "i", "enter":
-			t.insert = true
-			return nil, nil
-		case "d":
+			return t, nil
+		case key.Matches(msg, syncKeys.Edit):
+			switch t.focus {
+			case 0, 1, 2:
+				return t, t.startEdit()
+			case 3:
+				t.dryRun = !t.dryRun
+				return t, setStatusCmd("dry-run "+onOff(t.dryRun), false)
+			case 4:
+				t.combined = !t.combined
+				return t, setStatusCmd("combined go+meta PRs "+onOff(t.combined), false)
+			}
+			return t, nil
+		case key.Matches(msg, navKeys.Mark):
+			if t.focus == 3 {
+				t.dryRun = !t.dryRun
+				return t, setStatusCmd("dry-run "+onOff(t.dryRun), false)
+			}
+			if t.focus == 4 {
+				t.combined = !t.combined
+				return t, setStatusCmd("combined go+meta PRs "+onOff(t.combined), false)
+			}
+			return t, nil
+		case key.Matches(msg, syncKeys.DryRun):
 			t.dryRun = !t.dryRun
-			t.ui.SetStatus("dry-run "+onOff(t.dryRun), false)
-			return nil, nil
-		case "c":
+			return t, setStatusCmd("dry-run "+onOff(t.dryRun), false)
+		case key.Matches(msg, syncKeys.Combined):
 			t.combined = !t.combined
-			t.ui.SetStatus("combined go+meta PRs "+onOff(t.combined), false)
-			return nil, nil
-		case "p":
-			if t.planLoading || t.running {
-				return nil, nil // a plan or a run is already in flight
-			}
-			t.planLoading = true
-			req := t.request()
-			eng := t.ui.Eng
-			label := "plan " + req.Branch
-			t.ui.SetStatus("planning "+req.Branch+"…", false)
-			return nil, func() tea.Msg {
-				t.ui.Send(logActionMsg{label: label})
-				// Fresh: the plan drives PR creation and must see the
-				// current pins, not the cached ones.
-				plan, err := eng.PlanSync(ghserv.FreshCtx(context.Background()), req, nil)
-				note := ""
-				if err != nil {
-					note = err.Error()
-				}
-				t.ui.Send(logActionMsg{label: label, done: true, ok: err == nil, note: note})
-				return syncPlanMsg{plan: plan, err: err}
-			}
-		case "x":
-			t.requestExecute()
-			return nil, nil
+			return t, setStatusCmd("combined go+meta PRs "+onOff(t.combined), false)
+		case key.Matches(msg, syncKeys.Plan):
+			return t, t.startPlanCmd()
+		case key.Matches(msg, syncKeys.Execute):
+			return t, t.requestExecute(verbose)
+		case key.Matches(msg, navKeys.PageDown), key.Matches(msg, navKeys.PageUp):
+			var cmd tea.Cmd
+			t.vp, cmd = t.vp.Update(msg)
+			return t, cmd
 		}
 	}
-	return nil, nil
+	return t, nil
 }
 
-func (t *syncTab) requestExecute() {
+func (t *syncTab) startPlanCmd() tea.Cmd {
+	if t.planLoading || t.running {
+		return nil
+	}
+	t.planLoading = true
+	req := t.request()
+	eng := t.deps.Eng
+	ctx := t.deps.ctx()
+	send := t.deps.Send
+	label := "plan " + req.Branch
+	cmd := func() tea.Msg {
+		if send != nil {
+			send(logActionMsg{label: label})
+		}
+		plan, err := eng.PlanSync(ghserv.FreshCtx(ctx), req, nil)
+		note := ""
+		if err != nil {
+			note = err.Error()
+		}
+		if send != nil {
+			send(logActionMsg{label: label, done: true, ok: err == nil, note: note})
+		}
+		return syncPlanMsg{plan: plan, err: err}
+	}
+	return tea.Batch(setStatusCmd("planning "+req.Branch+"…", false), cmd)
+}
+
+func (t *syncTab) updateInsert(msg tea.KeyPressMsg) (Tab, tea.Cmd) {
+	switch msg.String() {
+	case "esc":
+		t.stopEdit()
+		return t, nil
+	case "tab", "enter":
+		t.inputs[t.focus].Blur()
+		if t.focus < 2 {
+			t.focus++
+			return t, t.inputs[t.focus].Focus()
+		}
+		t.insert = false
+		return t, nil
+	case "shift+tab":
+		t.inputs[t.focus].Blur()
+		if t.focus > 0 {
+			t.focus--
+			return t, t.inputs[t.focus].Focus()
+		}
+		t.insert = false
+		return t, nil
+	}
+	var cmd tea.Cmd
+	t.inputs[t.focus], cmd = t.inputs[t.focus].Update(msg)
+	return t, cmd
+}
+
+func (t *syncTab) requestExecute(verbose bool) tea.Cmd {
 	if t.plan == nil {
-		t.ui.SetStatus("create a plan first (p)", true)
-		return
+		return setStatusCmd("create a plan first (p)", true)
 	}
 	if t.planLoading || t.running {
-		// A sync is already running: never start a second one.
-		t.ui.SetStatus("sync already running", true)
-		return
+		return setStatusCmd("sync already running", true)
 	}
 	req := t.request()
 	plan := t.plan
-	eng := t.ui.Eng
+	eng := t.deps.Eng
+	ctx := t.deps.ctx()
+	send := t.deps.Send
 	dry := t.dryRun
-	// Snapshot the flag: the event loop toggles it (v) while the run is
-	// in flight, the worker goroutine must not read shared state.
-	verbose := t.ui.Cfg.Verbose
 	actionables := plan.Actionable()
+	if len(actionables) == 0 {
+		return setStatusCmd("no actionable items in plan", false)
+	}
 	logLabel := "sync " + req.Branch
 	if dry {
 		logLabel += " (dry-run)"
 	}
-	confirm := fmt.Sprintf("%s branch %s (%d actionable of %d items, dry-run=%s)?",
-		map[bool]string{true: "Dry-run sync", false: "Execute sync"}[dry],
-		req.Branch, len(actionables), len(plan.Items), onOff(dry))
+
+	verb := "Execute sync"
+	confirmLabel := "Execute"
+	if dry {
+		verb = "Dry-run sync"
+		confirmLabel = "Run Dry-Run"
+	}
+	title := fmt.Sprintf("%s branch %s (%d actionable of %d items)?",
+		verb, req.Branch, len(actionables), len(plan.Items))
+	body := ""
 	if len(actionables) > 1 {
-		// Several repos are in play: list them so the confirmation
-		// says what it touches, not just how much.
 		items := make([]string, 0, len(actionables))
 		for _, item := range actionables {
 			items = append(items, fmt.Sprintf("%s — %s via %s", item.Repo, item.Kind, item.HeadBranch))
 		}
-		confirm = strings.Join(bulletLines(confirm, items, 10), "\n")
+		lines := bulletLines(title, items, 10)
+		title = lines[0]
+		body = strings.Join(lines[1:], "\n")
 	}
-	// The flag goes up before the confirmation: while the dialog is open no
-	// second run can start, and declining takes the flag back down.
+
 	t.running = true
-	t.ui.Confirm(
-		confirm,
-		func() tea.Msg {
-			t.ui.Send(logActionMsg{label: logLabel})
-			logs := make(chan string, 256)
-			go func() {
-				results, err := eng.ExecuteSync(context.Background(), plan, housekeeping.SyncOptions{
-					DryRun:  dry,
-					Verbose: verbose,
-					Progress: func(format string, args ...any) {
-						logs <- fmt.Sprintf(format, args...)
-					},
-				})
-				close(logs)
-				note := ""
-				ok := err == nil
-				if err != nil {
-					note = err.Error()
-				} else {
-					doneCount := 0
-					for _, r := range results {
-						if r.OK {
-							doneCount++
-						}
+	run := func() tea.Msg {
+		ch := make(chan tea.Msg, 256)
+		go func() {
+			defer close(ch)
+			if send != nil {
+				send(logActionMsg{label: logLabel})
+			}
+			results, err := eng.ExecuteSync(ctx, plan, housekeeping.SyncOptions{
+				DryRun:  dry,
+				Verbose: verbose,
+				Progress: func(format string, args ...any) {
+					line := fmt.Sprintf(format, args...)
+					ch <- syncLogMsg(line)
+					if send != nil {
+						send(logInfoMsg(line))
 					}
-					note = fmt.Sprintf("%d/%d ok", doneCount, len(results))
+				},
+			})
+			note := ""
+			ok := err == nil
+			if err != nil {
+				note = err.Error()
+			} else {
+				doneCount := 0
+				for _, r := range results {
+					if r.OK {
+						doneCount++
+					}
 				}
-				t.ui.Send(logActionMsg{label: logLabel, done: true, ok: ok, note: note})
-				t.ui.Send(syncDoneMsg{results: results, err: err})
-			}()
-			// Pump the log channel as a one-shot command stream: each read
-			// schedules itself, so logs arrive incrementally without blocking.
-			var pump func() tea.Msg
-			pump = func() tea.Msg {
-				line, ok := <-logs
-				if !ok {
-					return nil
-				}
-				t.ui.Send(syncLogMsg(line))
-				t.ui.Send(logInfoMsg(line))
-				return pump()
+				note = fmt.Sprintf("%d/%d ok", doneCount, len(results))
 			}
-			return pump()
-		},
-		func() { t.running = false },
-	)
-}
-
-func (t *syncTab) updateInsert(key tea.KeyPressMsg) (tea.Model, tea.Cmd) {
-	switch key.String() {
-	case "esc":
-		t.insert = false
-		return nil, nil
-	case "tab", "enter":
-		if t.focus < 2 {
-			t.focus++
-		} else {
-			t.insert = false
-		}
-		return nil, nil
-	case "backspace":
-		t.mutateFocused(func(s string) string {
-			r := []rune(s)
-			if len(r) > 0 {
-				r = r[:len(r)-1]
+			if send != nil {
+				send(logActionMsg{label: logLabel, done: true, ok: ok, note: note})
 			}
-			return string(r)
-		})
-		return nil, nil
-	default:
-		if key.Text != "" {
-			ch := key.Text
-			t.mutateFocused(func(s string) string { return s + ch })
+			ch <- syncDoneMsg{results: results, err: err}
+		}()
+		first, ok := <-ch
+		if !ok {
+			return syncDoneMsg{}
 		}
-		return nil, nil
+		return syncStreamMsg{ch: ch, inner: first}
 	}
+
+	return requestConfirmCmd(confirmRequest{
+		Title:        title,
+		Body:         body,
+		ConfirmLabel: confirmLabel,
+		Destructive:  !dry,
+		OnConfirm:    run,
+		OnCancel:     func() tea.Msg { return syncActionCancelledMsg{} },
+	})
 }
 
-func (t *syncTab) mutateFocused(fn func(string) string) {
-	switch t.focus {
-	case 0:
-		t.branchInput = fn(t.branchInput)
-	case 1:
-		t.goInput = fn(t.goInput)
-	case 2:
-		t.metaInput = fn(t.metaInput)
+func (t *syncTab) View(th Theme, width, height int) string {
+	if width >= syncSplitBreakpoint {
+		formW := 48
+		rightW := max(30, width-formW-2)
+		left := t.renderForm(th, formW, height)
+		right := t.renderOutputPane(th, rightW, height)
+		sepLine := th.Hairline.Render("│ ")
+		sep := strings.Repeat(sepLine+"\n", max(0, height-1)) + sepLine
+		return fitLines(lipgloss.JoinHorizontal(lipgloss.Top, left, sep, right), height)
 	}
+
+	form := t.renderForm(th, width, 0)
+	formLines := strings.Split(form, "\n")
+	hair := th.Hairline.Render(strings.Repeat("─", max(1, width)))
+	used := len(formLines) + 1
+	outH := max(1, height-used)
+	right := t.renderOutputPane(th, width, outH)
+	return fitLines(form+"\n"+hair+"\n"+right, height)
 }
 
-func (t *syncTab) View(width, height int) string {
-	var b strings.Builder
+func (t *syncTab) renderForm(th Theme, width, maxHeight int) string {
+	tiStyles := textinput.DefaultStyles(th.IsDark)
+	tiStyles.Focused.Text = th.Accent
+	tiStyles.Focused.Placeholder = th.Dim
+	tiStyles.Blurred.Placeholder = th.Dim
 
-	// Form.
-	fields := []struct {
-		label string
-		value string
-	}{
-		{"branch", t.branchInput},
-		{"go target", t.goInput},
-		{"meta target", t.metaInput},
-	}
-	for i, f := range fields {
+	labels := [3]string{"Branch", "Go target", "Meta target"}
+	inputW := clampInt(width-18, 12, 46)
+
+	var lines []string
+	lines = append(lines, th.HeaderCell.Render(" SYNC CONFIGURATION"))
+	for i := 0; i < 3; i++ {
+		t.inputs[i].SetStyles(tiStyles)
+		t.inputs[i].SetWidth(inputW)
 		marker := "  "
+		labelStyle := th.Dim
 		if i == t.focus {
-			marker = styleCursor.Render("▸ ")
+			marker = th.Cursor.Render("▸ ")
+			labelStyle = th.Accent.Bold(true)
 		}
-		label := styleDim.Render(cell(f.label+":", 12))
-		value := cell(f.value, 44)
-		if i == t.focus {
-			shown := f.value
-			if t.insert {
-				shown += "▏"
-			}
-			value = styleAccent.Render(shown)
+		fieldView := t.inputs[i].View()
+		line := " " + marker + labelStyle.Render(cell(labels[i], 12)) + " " + fieldView
+		if i == t.focus && !t.insert {
+			line = th.ActiveRow.Render(padRight(line, width))
+		} else {
+			line = clampLine(line, width)
 		}
-		b.WriteString(marker + label + " " + value + "\n")
+		lines = append(lines, line)
 	}
-	b.WriteString(styleDim.Render("  empty targets are resolved automatically") + "\n\n")
 
-	// Plan.
-	if t.planLoading {
-		b.WriteString(styleWarn.Render(" computing plan…") + "\n")
-	} else if t.planErr != "" {
-		b.WriteString(styleErr.Render(" plan error: "+t.planErr) + "\n\n")
-	} else if t.plan != nil {
-		b.WriteString(styleHeaderCell.Render(" PLAN") + "\n")
+	renderToggle := func(idx int, label, hotkey string, on bool) string {
+		marker := "  "
+		if t.focus == idx {
+			marker = th.Cursor.Render("▸ ")
+		}
+		box := th.Dim.Render("[ ]")
+		if on {
+			box = th.OK.Bold(true).Render("[✓]")
+		}
+		line := " " + marker + box + " " + label + " " + th.Dim.Render("("+hotkey+")")
+		if t.focus == idx {
+			return th.ActiveRow.Render(padRight(line, width))
+		}
+		return clampLine(line, width)
+	}
+
+	lines = append(lines,
+		renderToggle(3, "Dry-run (plan without pushing)", "d", t.dryRun),
+		renderToggle(4, "Combined go+meta PRs", "c", t.combined),
+		th.Dim.Render(clampLine("   empty targets resolve automatically · p: plan · x: execute", width)),
+	)
+
+	out := strings.Join(lines, "\n")
+	if maxHeight > 0 {
+		return fitLines(out, maxHeight)
+	}
+	return out
+}
+
+func (t *syncTab) renderOutputPane(th Theme, width, height int) string {
+	var lines []string
+
+	switch {
+	case t.planLoading:
+		lines = append(lines, th.Warn.Render(" ◐ computing sync plan…"))
+	case t.planErr != "":
+		lines = append(lines, th.Err.Bold(true).Render(" ✗ Plan error"))
+		for _, wl := range strings.Split(wrapText("   "+t.planErr, max(16, width-2)), "\n") {
+			lines = append(lines, th.Err.Render(wl))
+		}
+	case t.plan != nil:
+		actionable := len(t.plan.Actionable())
+		header := fmt.Sprintf(" PLAN · %s (%d actionable of %d)", t.plan.Branch, actionable, len(t.plan.Items))
+		lines = append(lines, th.HeaderCell.Render(clampLine(header, width)))
+		if len(t.plan.Items) == 0 {
+			lines = append(lines, th.OK.Render("   ✓ everything is aligned, nothing to do"))
+		}
+		repoW := clampInt(width-48, 16, 26)
 		for _, item := range t.plan.Items {
 			var icon string
 			switch item.Action {
 			case housekeeping.ActionCreatePR:
-				icon = styleAccent.Render("→")
+				icon = th.Accent.Render("→")
 			case housekeeping.ActionUpdatePR:
-				icon = styleAccent.Render("↻")
+				icon = th.Accent.Render("↻")
 			default:
-				icon = styleDim.Render("=")
+				icon = th.Dim.Render("=")
 			}
-			line := fmt.Sprintf("%s %s -> %s (%s)",
-				housekeeping.ShortSHA(item.Current), housekeeping.ShortSHA(item.Target),
-				string(item.Kind), item.HeadBranch)
+			var detail string
+			if item.Kind == housekeeping.PinGoMeta {
+				detail = fmt.Sprintf("go %s→%s · meta %s→%s (%s)",
+					short7(item.Current), short7(item.Target),
+					short7(item.MetaCurrent), short7(item.MetaTarget),
+					item.HeadBranch)
+			} else {
+				detail = fmt.Sprintf("%s %s → %s (%s)",
+					string(item.Kind),
+					short7(item.Current), short7(item.Target),
+					item.HeadBranch)
+			}
 			if item.Action == housekeeping.ActionSkip {
-				line = styleDim.Render(line + "  – " + item.SkipReason)
+				detail = th.Dim.Render(string(item.Kind) + " · " + item.SkipReason)
 			}
-			b.WriteString("  " + icon + " " + cell(item.Repo, 26) + " " + line + "\n")
+			lines = append(lines, clampLine("   "+icon+" "+cell(item.Repo, repoW)+" "+detail, width))
 		}
-		b.WriteString("\n")
 	}
 
-	// Results / logs.
 	if rows := syncResultRows(t.results); len(rows) > 0 {
-		for _, line := range renderResults(rows) {
-			b.WriteString(line + "\n")
+		if len(lines) > 0 {
+			lines = append(lines, "")
 		}
-	} else {
-		for _, line := range renderLogTail(t.logs, height, strings.Count(b.String(), "\n")) {
-			b.WriteString(line + "\n")
+		lines = append(lines, renderResults(th, rows, width)...)
+	} else if len(t.logs) > 0 {
+		if len(lines) > 0 {
+			lines = append(lines, "")
+		}
+		lines = append(lines, th.HeaderCell.Render(" LOG"))
+		for _, ln := range t.logs {
+			lines = append(lines, th.Dim.Render(clampLine("   "+ln, width)))
 		}
 	}
 
-	return fitLines(b.String(), height)
+	if len(lines) == 0 {
+		return emptyState(th, width, height, th.Dim.Render("⇄"), "Enter a branch and press p to compute a sync plan", "or jump from Pins with S")
+	}
+
+	t.vp.SetWidth(width)
+	t.vp.SetHeight(height)
+	t.vp.SetContentLines(lines)
+	return fitLines(t.vp.View(), height)
 }
 
-// syncResultRows adapts the sync results to the shared result rows.
+func short7(sha string) string {
+	if len(sha) > 7 {
+		return sha[:7]
+	}
+	return sha
+}
+
 func syncResultRows(results []housekeeping.SyncResult) []resultRow {
 	rows := make([]resultRow, 0, len(results))
 	for _, r := range results {
 		rows = append(rows, resultRow{target: r.Item.Repo, ok: r.OK, msg: r.Message, url: r.PRURL})
 	}
 	return rows
-}
-
-func onOff(b bool) string {
-	if b {
-		return "on"
-	}
-	return "off"
 }

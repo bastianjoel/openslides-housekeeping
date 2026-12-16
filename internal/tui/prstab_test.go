@@ -2,11 +2,11 @@ package tui
 
 import (
 	"fmt"
-	"regexp"
 	"strings"
 	"testing"
 	"time"
 
+	"charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 
 	"github.com/OpenSlides/openslides-housekeeping/internal/ghserv"
@@ -30,8 +30,6 @@ func TestReplaceRepoEntries(t *testing.T) {
 		pr("openslides-go", 3),
 	}
 
-	// Merged PRs of the refreshed repo disappear, fresh ones are merged in
-	// sorted order, other repos are untouched.
 	got := replaceRepoEntries(old, "openslides-client", []housekeeping.PRWithChecks{
 		pr("openslides-client", 5),
 	})
@@ -45,7 +43,6 @@ func TestReplaceRepoEntries(t *testing.T) {
 		t.Errorf("second entry = %s#%d, want openslides-go#3", got[1].Info.Repo, got[1].Info.Number)
 	}
 
-	// An empty refresh drops the repo's entries entirely.
 	got = replaceRepoEntries(old, "openslides-go", nil)
 	if len(got) != 2 {
 		t.Fatalf("got %d entries, want 2", len(got))
@@ -64,17 +61,14 @@ func TestReplaceRepoEntriesGroupsByBase(t *testing.T) {
 		prOn("openslides-client", 10, "feature/vote"),
 	}
 
-	// Fresh entries land in the group of their base branch; groups are
-	// ordered main first, then feature branches. The refreshed repo's old
-	// entries are replaced, not kept.
 	got := replaceRepoEntries(old, "openslides-search", []housekeeping.PRWithChecks{
 		prOn("openslides-search", 508, "main"),
 		prOn("openslides-search", 9, "feature/vote"),
 	})
 	want := []string{
-		"openslides-autoupdate#1516", // main, repo sort
+		"openslides-autoupdate#1516",
 		"openslides-search#508",
-		"openslides-client#10", // feature/vote group
+		"openslides-client#10",
 		"openslides-search#9",
 	}
 	if len(got) != len(want) {
@@ -89,23 +83,19 @@ func TestReplaceRepoEntriesGroupsByBase(t *testing.T) {
 }
 
 func TestRestartTargets(t *testing.T) {
-	tab := &prsTab{
-		entries: []housekeeping.PRWithChecks{
-			pr("openslides-client", 1),
-			pr("openslides-search-service", 2),
-			pr("openslides-vote-service", 3),
-		},
-		marked: map[string]bool{},
+	tab := newPRsTab(testDeps(t))
+	tab.entries = []housekeeping.PRWithChecks{
+		pr("openslides-client", 1),
+		pr("openslides-search-service", 2),
+		pr("openslides-vote-service", 3),
 	}
 
-	// Without marks the PR under the cursor is the target.
 	tab.cursor = 1
 	targets := tab.restartTargets()
 	if len(targets) != 1 || targets[0].Info.Number != 2 {
 		t.Fatalf("cursor target = %+v, want search-service#2", targets)
 	}
 
-	// Marks win over the cursor, in list order.
 	tab.marked[entryKey("openslides-vote-service", 3)] = true
 	tab.marked[entryKey("openslides-client", 1)] = true
 	targets = tab.restartTargets()
@@ -113,99 +103,21 @@ func TestRestartTargets(t *testing.T) {
 		t.Fatalf("marked targets = %+v, want #1 and #3 in list order", targets)
 	}
 
-	// An empty list has no target.
-	empty := &prsTab{marked: map[string]bool{}}
+	empty := newPRsTab(testDeps(t))
 	if got := empty.restartTargets(); len(got) != 0 {
 		t.Fatalf("empty tab targets = %+v, want none", got)
 	}
 }
 
-func TestPipelineLabelStates(t *testing.T) {
-	ansi := regexp.MustCompile("\x1b\\[[0-9;]*m")
-	cases := []struct {
-		summary *ghserv.CheckSummary
-		want    string
-	}{
-		{nil, "–"},
-		{&ghserv.CheckSummary{State: ghserv.CheckNone}, "– none"},
-		{&ghserv.CheckSummary{State: ghserv.CheckSuccess, Passed: 3}, "✔ 3"},
-		{&ghserv.CheckSummary{State: ghserv.CheckSuccess, Passed: 3, Failed: 1, Required: true}, "✔ 3 +1"},
-		{&ghserv.CheckSummary{State: ghserv.CheckSuccess, Passed: 2, Pending: 1, Required: true}, "✔ 2 +1"},
-		{&ghserv.CheckSummary{State: ghserv.CheckFailure, Failed: 2, Total: 7}, "✘ 2/7"},
-		{&ghserv.CheckSummary{State: ghserv.CheckPending, Pending: 1}, "◐ 1"},
-	}
-	for _, c := range cases {
-		if got := ansi.ReplaceAllString(pipelineLabel(c.summary), ""); got != c.want {
-			t.Errorf("pipelineLabel(%+v) = %q, want %q", c.summary, got, c.want)
-		}
-	}
-}
-
-func TestChecksLabelRequiredAware(t *testing.T) {
-	ansi := regexp.MustCompile("\x1b\\[[0-9;]*m")
-	cases := []struct {
-		summary *ghserv.CheckSummary
-		want    string
-	}{
-		{
-			&ghserv.CheckSummary{State: ghserv.CheckSuccess, Passed: 3, Failed: 1, Required: true},
-			"✔ pass (3 +1)",
-		},
-		{
-			&ghserv.CheckSummary{State: ghserv.CheckFailure, Required: true,
-				RequiredFailed: 1, Failed: 2, Total: 7},
-			"✘ 1 required failed (2/7)",
-		},
-		{
-			&ghserv.CheckSummary{State: ghserv.CheckFailure, Failed: 2, Total: 7},
-			"✘ fail (2/7)",
-		},
-		{
-			&ghserv.CheckSummary{State: ghserv.CheckPending, Required: true, RequiredPending: 2},
-			"◐ running (2 required)",
-		},
-	}
-	for _, c := range cases {
-		if got := ansi.ReplaceAllString(checksLabel(c.summary), ""); got != c.want {
-			t.Errorf("checksLabel(%+v) = %q, want %q", c.summary, got, c.want)
-		}
-	}
-}
-
-func TestOpenPRFor(t *testing.T) {
-	tab := &alignTab{prs: map[string][]housekeeping.OpenUpdatePR{
-		"main": {
-			{Repo: "openslides-client", Number: 6805, Kind: housekeeping.PinGo},
-			{Repo: "openslides-backend", Number: 12, Kind: housekeeping.PinMeta},
-		},
-	}}
-
-	if pr := tab.openPRFor("main", "openslides-client", housekeeping.PinGo); pr == nil || pr.Number != 6805 {
-		t.Errorf("go PR lookup = %+v, want #6805", pr)
-	}
-	if pr := tab.openPRFor("main", "openslides-client", housekeeping.PinMeta); pr != nil {
-		t.Errorf("wrong kind matched: %+v", pr)
-	}
-	if pr := tab.openPRFor("stable/4.3.x", "openslides-client", housekeeping.PinGo); pr != nil {
-		t.Errorf("wrong branch matched: %+v", pr)
-	}
-	if pr := tab.openPRFor("main", "openslides-client", ""); pr != nil {
-		t.Errorf("empty kind matched: %+v", pr)
-	}
-}
-
 func TestPRSColumnsFitTerminal(t *testing.T) {
-	// Wide terminals keep the generous default columns.
 	repo, title, checks := prsColumns(120)
-	if repo != 26 || title != 62 || checks != 18 {
-		t.Errorf("wide columns = %d/%d/%d, want 26/62/18", repo, title, checks)
+	if repo != 26 || title != 60 || checks != 18 {
+		t.Errorf("wide columns = %d/%d/%d, want 26/60/18", repo, title, checks)
 	}
 
-	// On narrow terminals rows must fit the terminal width exactly,
-	// keeping the title column at its floor.
 	for _, width := range []int{48, 56, 64, 72, 80} {
 		repo, title, checks := prsColumns(width)
-		total := 4 + repo + 6 + title + checks + 4 // marker + separators
+		total := 1 + 4 + repo + 6 + title + checks + 4
 		if total > width {
 			t.Errorf("columns %d/%d/%d overflow width %d (total %d)", repo, title, checks, width, total)
 		}
@@ -220,10 +132,10 @@ func TestPRSColumnsFitTerminal(t *testing.T) {
 
 func TestPRSPositionIndicator(t *testing.T) {
 	now := time.Now()
-	tab := &prsTab{
-		entries: []housekeeping.PRWithChecks{pr("a", 1), pr("a", 2), pr("b", 3)},
-		last:    now,
-	}
+	tab := newPRsTab(testDeps(t))
+	tab.entries = []housekeeping.PRWithChecks{pr("a", 1), pr("a", 2), pr("b", 3)}
+	tab.last = now
+
 	if got := tab.InfoLabel(); !strings.HasPrefix(got, "1/3") {
 		t.Errorf("initial position label = %q, want 1/3 prefix", got)
 	}
@@ -231,65 +143,102 @@ func TestPRSPositionIndicator(t *testing.T) {
 	if got := tab.InfoLabel(); !strings.HasPrefix(got, "3/3") {
 		t.Errorf("cursor label = %q, want 3/3 prefix", got)
 	}
-	// The timestamp still rides along.
-	if !strings.Contains(tab.InfoLabel(), "PRs updated") {
-		t.Errorf("position label lost the timestamp: %q", tab.InfoLabel())
+	if !strings.Contains(tab.InfoLabel(), "updated") {
+		t.Errorf("position label lost timestamp: %q", tab.InfoLabel())
 	}
-	// While busy, the progress label wins over the position.
 	tab.busy = "restarting"
 	if got := tab.InfoLabel(); got != "restarting…" {
 		t.Errorf("busy label = %q, want progress", got)
 	}
-	// Without entries there is no position at all.
-	empty := &prsTab{last: now}
+	empty := newPRsTab(testDeps(t))
+	empty.last = now
 	if got := empty.InfoLabel(); strings.Contains(got, "/") {
 		t.Errorf("empty tab shows a position: %q", got)
 	}
 }
 
-func TestPRSGroupHeaderCounts(t *testing.T) {
-	stub := newUIStub()
-	tab := newPRsTab(stub.ui)
-	// Grouped by base branch, with the groups adjacent like the real
-	// (sorted) entry order; the count spans the whole group.
+func TestPRSGroupHeaderCountsFixedGrammar(t *testing.T) {
+	th := NewTheme(true)
+	tab := newPRsTab(testDeps(t))
 	tab.entries = []housekeeping.PRWithChecks{
 		prOn("a", 1, "main"),
 		prOn("b", 2, "main"),
 		prOn("d", 4, "main"),
 		prOn("c", 3, "stable/4"),
 	}
-	out := tab.View(120, 12)
-	if !strings.Contains(out, "MAIN · 3 s") {
-		t.Errorf("group header misses the count:\n%s", out)
+	out := tab.View(th, 120, 14)
+	if !strings.Contains(out, "MAIN · 3 PRs") {
+		t.Errorf("group header misses fixed plural PRs:\n%s", out)
 	}
-	if !strings.Contains(out, "STABLE/4 · 1") {
+	if !strings.Contains(out, "STABLE/4 · 1 PR") {
 		t.Errorf("single-entry group header wrong:\n%s", out)
 	}
-	// The header appears once per group.
 	if n := strings.Count(out, "MAIN ·"); n != 1 {
 		t.Errorf("main group header appears %d times, want 1", n)
 	}
 }
 
-func TestPRSHelpMentionsExpand(t *testing.T) {
-	stub := newUIStub()
-	tab := newPRsTab(stub.ui)
-	if !strings.Contains(tab.Help(), "enter: details") {
-		t.Errorf("help omits enter:\n%s", tab.Help())
+func TestPRSFilterAndMarkReady(t *testing.T) {
+	tab := newPRsTab(testDeps(t))
+	tab.entries = []housekeeping.PRWithChecks{
+		{
+			Info:   ghserv.PRInfo{Repo: "openslides-client", Number: 1, Title: "Update go", BaseRef: "main"},
+			Checks: &ghserv.CheckSummary{State: ghserv.CheckSuccess, Passed: 3},
+		},
+		{
+			Info:   ghserv.PRInfo{Repo: "openslides-backend", Number: 2, Title: "Update meta", BaseRef: "main"},
+			Checks: &ghserv.CheckSummary{State: ghserv.CheckFailure, Failed: 1, Total: 2},
+		},
+		{
+			Info:   ghserv.PRInfo{Repo: "openslides-vote", Number: 3, Title: "Update go", BaseRef: "main"},
+			Checks: &ghserv.CheckSummary{State: ghserv.CheckSuccess, Passed: 2},
+		},
+	}
+
+	// "A" marks all mergeable (ready) PRs, skipping failed ones.
+	_, _ = tab.Update(keyRune('A'), false)
+	if len(tab.marked) != 2 || !tab.marked["openslides-client#1"] || !tab.marked["openslides-vote#3"] {
+		t.Fatalf("marked after A = %+v, want #1 and #3", tab.marked)
+	}
+	// Pressing "A" again unmarks them.
+	_, _ = tab.Update(keyRune('A'), false)
+	if len(tab.marked) != 0 {
+		t.Fatalf("marked after second A = %+v, want empty", tab.marked)
+	}
+
+	// "f" cycles status filter to Ready.
+	_, _ = tab.Update(keyRune('f'), false)
+	if tab.statusFlt != prFilterReady {
+		t.Fatalf("statusFlt = %v, want Ready", tab.statusFlt)
+	}
+	if got := len(tab.filteredEntries()); got != 2 {
+		t.Errorf("filtered Ready len = %d, want 2", got)
+	}
+
+	// "/" live filter narrows further.
+	_, _ = tab.Update(keyRune('/'), false)
+	_, _ = tab.Update(tea.PasteMsg{Content: "vote"}, false)
+	_, _ = tab.Update(tea.KeyPressMsg{Code: tea.KeyEnter}, false)
+	if got := tab.filteredEntries(); len(got) != 1 || got[0].Info.Repo != "openslides-vote" {
+		t.Errorf("filteredEntries after /vote = %+v", got)
 	}
 }
 
-func TestPRSOverflowIndicator(t *testing.T) {
-	stub := newUIStub()
-	tab := newPRsTab(stub.ui)
+func TestPRSOverflowKeepsCursorVisible(t *testing.T) {
+	th := NewTheme(true)
+	tab := newPRsTab(testDeps(t))
 	for i := 1; i <= 30; i++ {
 		tab.entries = append(tab.entries, prOn(fmt.Sprintf("repo-%02d", i), i, "main"))
 	}
-	out := tab.View(100, 8)
-	if !strings.Contains(out, "more below") {
-		t.Errorf("clipped list shows no overflow hint:\n%s", out)
+	tab.cursor = 20
+	out := tab.View(th, 100, 10)
+	if !strings.Contains(out, "more above") || !strings.Contains(out, "more below") {
+		t.Errorf("clipped middle list misses overflow hints:\n%s", out)
 	}
-	if n := lipgloss.Height(out); n > 8 {
-		t.Errorf("view is %d lines, want at most 8", n)
+	if !strings.Contains(out, "repo-21") {
+		t.Errorf("cursor row repo-21 clipped behind overflow indicator:\n%s", out)
+	}
+	if n := lipgloss.Height(out); n > 10 {
+		t.Errorf("view is %d lines, want at most 10", n)
 	}
 }

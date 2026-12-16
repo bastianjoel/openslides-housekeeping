@@ -1,11 +1,13 @@
 package tui
 
 import (
+	"context"
 	"regexp"
 	"strings"
 	"testing"
-	"time"
 
+	"charm.land/bubbles/v2/key"
+	"charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 
 	"github.com/OpenSlides/openslides-housekeeping/internal/config"
@@ -13,133 +15,263 @@ import (
 	"github.com/OpenSlides/openslides-housekeeping/internal/housekeeping"
 )
 
-func TestLayoutTooSmall(t *testing.T) {
-	// Below the minimum grid the layout is replaced by a resize hint
-	// instead of rendering a cramped, overlapping UI. The check happens
-	// before the tabs are touched, so a bare model is enough.
-	m := Model{st: &rootState{}, width: minTerminalWidth - 1, height: minTerminalHeight}
-	out := m.layout()
-	if !strings.Contains(out, "too small") {
-		t.Errorf("narrow terminal layout = %q, want the resize hint", out)
-	}
-	if !strings.Contains(out, "48×8") {
-		t.Errorf("hint misses the minimum size: %q", out)
-	}
-
-	m = Model{st: &rootState{}, width: minTerminalWidth, height: minTerminalHeight - 1}
-	if out := m.layout(); !strings.Contains(out, "too small") {
-		t.Errorf("short terminal layout = %q, want the resize hint", out)
-	}
-
-	// At the minimum the hint is gone (the layout itself needs a wired UI,
-	// which the tab tests cover).
-	m = Model{st: &rootState{}, width: 0, height: 0}
-	if out := m.layout(); out != "starting…" {
-		t.Errorf("zero size layout = %q, want the starting placeholder", out)
-	}
-}
-
-func TestStatusFadesOut(t *testing.T) {
-	// The spinner tick doubles as the toast clock: an informational status
-	// older than the TTL disappears, so an idle UI stays calm.
-	st := &rootState{status: "checking all branches…", statusAt: time.Now().Add(-2 * statusTTL)}
-	m := Model{st: st}
-
-	if _, cmd := m.Update(spinnerTickMsg(time.Now())); cmd == nil {
-		t.Error("tick did not reschedule")
-	}
-	if st.status != "" {
-		t.Errorf("stale info status kept: %q", st.status)
-	}
-
-	// Errors stay until the next status replaces them: they ask for attention.
-	st.status = "push failed"
-	st.statusIsErr = true
-	st.statusAt = time.Now().Add(-time.Hour)
-	m.Update(spinnerTickMsg(time.Now()))
-	if st.status != "push failed" {
-		t.Errorf("error status expired: %q", st.status)
-	}
-
-	// A fresh info status stays long enough to be read.
-	st.status, st.statusIsErr = "planning PR…", false
-	st.statusAt = time.Now()
-	m.Update(spinnerTickMsg(time.Now()))
-	if st.status != "planning PR…" {
-		t.Errorf("fresh status expired: %q", st.status)
-	}
-}
-
-func TestHeaderSingleLine(t *testing.T) {
-	stub := newUIStub()
+func testDeps(t *testing.T) Deps {
+	t.Helper()
 	cfg := config.Default()
 	cfg.CacheDir = t.TempDir()
-	stub.ui.Eng = housekeeping.NewEngine(ghserv.NewWithClient(cfg, nil), cfg)
-	stub.ui.Cfg = cfg
-	m := Model{
-		ui:    stub.ui,
-		st:    &rootState{},
-		tabs:  []Tab{newPRsTab(stub.ui), newAlignTab(stub.ui), newSyncTab(stub.ui), newFeatureTab(stub.ui)},
-		width: 160,
-	}
-
-	// Wide enough: brand and tabs share one line, buying the content area
-	// a row.
-	out := m.renderHeader()
-	if h := lipgloss.Height(out); h != 1 {
-		t.Errorf("wide header has %d lines, want 1:\n%s", h, out)
-	}
-	if !strings.Contains(out, "OpenSlides Housekeeping") || !strings.Contains(out, "PRs") {
-		t.Errorf("single-line header misses parts:\n%s", out)
-	}
-
-	// Too narrow (or with the long token warning): back to two lines.
-	m.width = 80
-	if h := lipgloss.Height(m.renderHeader()); h != 2 {
-		t.Errorf("narrow header has %d lines, want 2", h)
+	eng := housekeeping.NewEngine(ghserv.NewWithClient(cfg, nil), cfg)
+	return Deps{
+		Ctx: context.Background(),
+		Eng: eng,
+		Cfg: cfg,
 	}
 }
 
-func TestRenderHelpBody(t *testing.T) {
-	ansi := regexp.MustCompile("\x1b\\[[0-9;]*m")
-	out := renderHelpBody(60,
-		"j/k: select · space: mark",
-		"1-4/tab: switch panes\n\nany key closes")
-	plain := ansi.ReplaceAllString(out, "")
-	lines := strings.Split(plain, "\n")
-	if len(lines) != 5 {
-		t.Fatalf("got %d lines, want 5:\n%s", len(lines), plain)
+func TestLayoutTooSmall(t *testing.T) {
+	m := newRootModel(testDeps(t))
+	m.width, m.height = minTerminalWidth-1, minTerminalHeight
+	out := m.layout()
+	if !strings.Contains(out, "too small") {
+		t.Errorf("narrow terminal layout = %q, want resize hint", out)
 	}
-	// Every binding survives, keys start at the same column.
-	for _, want := range []string{"j/k", "select", "space", "mark", "1-4/tab", "switch panes", "any key closes"} {
+	if !strings.Contains(out, "48×8") {
+		t.Errorf("hint misses minimum size: %q", out)
+	}
+
+	m.width, m.height = minTerminalWidth, minTerminalHeight-1
+	if out := m.layout(); !strings.Contains(out, "too small") {
+		t.Errorf("short terminal layout = %q, want resize hint", out)
+	}
+
+	m.width, m.height = 0, 0
+	if out := m.layout(); out != "starting…" {
+		t.Errorf("zero size layout = %q, want starting placeholder", out)
+	}
+}
+
+func TestStatusFadesOutViaExpireMsg(t *testing.T) {
+	m := newRootModel(testDeps(t))
+
+	updated, cmd := m.Update(statusMsg{text: "checking all branches…", isErr: false})
+	m = updated.(Model)
+	if m.status != "checking all branches…" {
+		t.Fatalf("status = %q", m.status)
+	}
+	if cmd == nil {
+		t.Fatal("info status did not schedule expire timer")
+	}
+	// Matching seq clears informational status.
+	updated, _ = m.Update(statusExpireMsg{seq: m.statusSeq})
+	m = updated.(Model)
+	if m.status != "" {
+		t.Errorf("status not cleared on matching expire: %q", m.status)
+	}
+
+	// Stale seq does not clear a newer status.
+	updated, _ = m.Update(statusMsg{text: "first", isErr: false})
+	m = updated.(Model)
+	oldSeq := m.statusSeq
+	updated, _ = m.Update(statusMsg{text: "second", isErr: false})
+	m = updated.(Model)
+	updated, _ = m.Update(statusExpireMsg{seq: oldSeq})
+	m = updated.(Model)
+	if m.status != "second" {
+		t.Errorf("stale expire cleared newer status: %q", m.status)
+	}
+
+	// Errors stay and do not schedule auto-expire.
+	updated, cmd = m.Update(statusMsg{text: "push failed", isErr: true})
+	m = updated.(Model)
+	if cmd != nil {
+		t.Error("error status scheduled auto-expire")
+	}
+	if m.status != "push failed" || !m.statusIsErr {
+		t.Errorf("error status = %q err=%v", m.status, m.statusIsErr)
+	}
+}
+
+func TestHeaderSingleLineAndStacked(t *testing.T) {
+	ansiRe := regexp.MustCompile("\x1b\\[[0-9;]*m")
+	m := newRootModel(testDeps(t))
+	m.tabs[0].(*prsTab).entries = []housekeeping.PRWithChecks{
+		{
+			Info:   ghserv.PRInfo{Repo: "openslides-client", Number: 1},
+			Checks: &ghserv.CheckSummary{State: ghserv.CheckSuccess, Passed: 1},
+		},
+	}
+	m.tabs[3].(*featureTab).branches = []housekeeping.FeatureBranch{
+		{Repo: "OpenSlides", Name: "feature/vote", Behind: 3},
+	}
+
+	wide, hits := renderHeader(m.theme, m.deps.Cfg.Org, true, m.tabs, m.active, 160)
+	if h := lipgloss.Height(wide); h != 2 {
+		t.Errorf("wide header + hairline height = %d, want 2:\n%s", h, wide)
+	}
+	if len(hits) != 4 {
+		t.Errorf("tab hit zones = %d, want 4", len(hits))
+	}
+	plain := ansiRe.ReplaceAllString(wide, "")
+	if !strings.Contains(plain, "1 PRs   2 Pins   3 Sync   4 Features") {
+		t.Errorf("header tabs should not show counts/badges:\n%s", plain)
+	}
+
+	narrow, _ := renderHeader(m.theme, m.deps.Cfg.Org, true, m.tabs, m.active, 60)
+	if h := lipgloss.Height(narrow); h != 3 {
+		t.Errorf("narrow header + hairline height = %d, want 3:\n%s", h, narrow)
+	}
+}
+
+func TestConfirmModalDefaultsAndFIFOQueue(t *testing.T) {
+	// Destructive defaults to Cancel (focus 0); non-destructive defaults to Confirm (focus 1).
+	destr := newConfirmModal(confirmRequest{Title: "Merge?", Destructive: true})
+	if destr.focus != 0 {
+		t.Errorf("destructive default focus = %d, want 0 (Cancel)", destr.focus)
+	}
+	if res := destr.Update(tea.KeyPressMsg{Code: tea.KeyEnter}); res != confirmDeclined {
+		t.Errorf("Enter on default destructive modal = %v, want confirmDeclined", res)
+	}
+
+	safe := newConfirmModal(confirmRequest{Title: "Dry-run?", Destructive: false})
+	if safe.focus != 1 {
+		t.Errorf("non-destructive default focus = %d, want 1 (Confirm)", safe.focus)
+	}
+	if res := safe.Update(tea.KeyPressMsg{Code: tea.KeyEnter}); res != confirmAccepted {
+		t.Errorf("Enter on default non-destructive modal = %v, want confirmAccepted", res)
+	}
+
+	// Tab toggles focus to Confirm on destructive modal.
+	destr.Update(tea.KeyPressMsg{Code: tea.KeyTab})
+	if res := destr.Update(tea.KeyPressMsg{Code: tea.KeyEnter}); res != confirmAccepted {
+		t.Errorf("Enter after Tab = %v, want confirmAccepted", res)
+	}
+
+	// FIFO queue on root Model.
+	m := newRootModel(testDeps(t))
+	u1, _ := m.Update(confirmRequestMsg{req: confirmRequest{Title: "First"}})
+	m = u1.(Model)
+	u2, _ := m.Update(confirmRequestMsg{req: confirmRequest{Title: "Second"}})
+	m = u2.(Model)
+	if m.activeConfirm == nil || m.activeConfirm.req.Title != "First" {
+		t.Fatalf("activeConfirm = %+v, want First", m.activeConfirm)
+	}
+	if len(m.confirmQueue) != 1 || m.confirmQueue[0].Title != "Second" {
+		t.Fatalf("confirmQueue = %+v, want [Second]", m.confirmQueue)
+	}
+
+	// Dismissing First promotes Second.
+	u3, _ := m.Update(tea.KeyPressMsg{Code: 'n', Text: "n"})
+	m = u3.(Model)
+	if m.activeConfirm == nil || m.activeConfirm.req.Title != "Second" {
+		t.Fatalf("promoted activeConfirm = %+v, want Second", m.activeConfirm)
+	}
+}
+
+func TestAskpassModalPasteAndTyping(t *testing.T) {
+	reply := make(chan string, 1)
+	m := newRootModel(testDeps(t))
+	u, _ := m.Update(askpassPromptMsg{prompt: "Enter passphrase", reply: reply})
+	m = u.(Model)
+	if m.askpass == nil {
+		t.Fatal("askpass modal did not open")
+	}
+
+	u, _ = m.Update(tea.PasteMsg{Content: "s3cr3t"})
+	m = u.(Model)
+	u, _ = m.Update(tea.KeyPressMsg{Code: '!', Text: "!"})
+	m = u.(Model)
+	u, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	m = u.(Model)
+
+	if m.askpass != nil {
+		t.Error("askpass modal did not close on Enter")
+	}
+	if got := <-reply; got != "s3cr3t!" {
+		t.Errorf("askpass reply = %q, want s3cr3t!", got)
+	}
+}
+
+func TestOpenInSyncCrossTabHandoff(t *testing.T) {
+	m := newRootModel(testDeps(t))
+	if m.active != 0 {
+		t.Fatalf("initial tab = %d, want 0", m.active)
+	}
+
+	u, _ := m.Update(openInSyncMsg{branch: "feature/vote"})
+	m = u.(Model)
+	if m.active != 2 {
+		t.Fatalf("active tab = %d, want 2 (Sync)", m.active)
+	}
+	st := m.tabs[2].(*syncTab)
+	if got := st.inputs[0].Value(); got != "feature/vote" {
+		t.Errorf("Sync branch input = %q, want feature/vote", got)
+	}
+}
+
+func TestLayoutDimensionsAcrossBreakpoints(t *testing.T) {
+	sizes := []struct{ w, h int }{
+		{48, 8},
+		{70, 24},
+		{100, 30},
+		{160, 45},
+	}
+
+	for _, sz := range sizes {
+		m := newRootModel(testDeps(t))
+		m.width, m.height = sz.w, sz.h
+
+		// Seed realistic state in all 4 tabs.
+		pt := m.tabs[0].(*prsTab)
+		pt.entries = []housekeeping.PRWithChecks{
+			{
+				Info:   ghserv.PRInfo{Repo: "openslides-client", Number: 6805, Title: "Update openslides-go to a1b2c3d", BaseRef: "main"},
+				Checks: &ghserv.CheckSummary{State: ghserv.CheckSuccess, Passed: 4},
+			},
+		}
+		at := m.tabs[1].(*alignTab)
+		at.branches = []string{"main", "feature/vote"}
+		at.cursor = "main"
+		at.reports["main"] = &housekeeping.BranchReport{
+			Branch: "main",
+			GoPins: []housekeeping.Pin{{Service: "openslides-autoupdate-service", Kind: housekeeping.PinGo, SHA: "111111111111"}},
+		}
+		ft := m.tabs[3].(*featureTab)
+		ft.branches = []housekeeping.FeatureBranch{
+			{Repo: "OpenSlides", Name: "feature/vote", Head: "222222222222", Behind: 3, Ahead: 1},
+		}
+
+		for tabIdx := range m.tabs {
+			m.active = tabIdx
+			out := m.layout()
+			if h := lipgloss.Height(out); h != sz.h {
+				t.Errorf("tab %d at %dx%d: height=%d, want %d", tabIdx, sz.w, sz.h, h, sz.h)
+			}
+			for lineNo, ln := range strings.Split(out, "\n") {
+				if w := lipgloss.Width(ln); w > sz.w {
+					t.Errorf("tab %d at %dx%d line %d width=%d > %d: %q", tabIdx, sz.w, sz.h, lineNo, w, sz.w, ln)
+				}
+			}
+		}
+	}
+}
+
+func TestRenderHelpSections(t *testing.T) {
+	ansiRe := regexp.MustCompile("\x1b\\[[0-9;]*m")
+	th := NewTheme(true)
+	out := renderHelpSections(th, 60, helpSection{
+		Title: "Navigation",
+		Bindings: []key.Binding{
+			navKeys.Down,
+			navKeys.Mark,
+		},
+	}, globalHelpSection())
+	plain := ansiRe.ReplaceAllString(out, "")
+	lines := strings.Split(plain, "\n")
+	for _, want := range []string{"NAVIGATION", "j/k", "navigate", "space", "mark", "GLOBAL", "quit"} {
 		if !strings.Contains(plain, want) {
 			t.Errorf("help body misses %q:\n%s", want, plain)
 		}
 	}
-	if strings.Index(lines[0], "select") != strings.Index(lines[1], "mark") {
-		t.Errorf("key columns not aligned:\n%q\n%q", lines[0], lines[1])
-	}
-}
-
-func TestWrapTextBulletIndent(t *testing.T) {
-	// Bullets keep their indentation, and wrapped lines align under the
-	// bullet text so a long list entry reads as one item.
-	out := wrapText("  • alpha beta gamma delta", 20)
-	lines := strings.Split(out, "\n")
-	if len(lines) < 2 {
-		t.Fatalf("no wrap: %q", out)
-	}
-	if !strings.HasPrefix(lines[0], "  • ") {
-		t.Errorf("first line lost its bullet indent: %q", lines[0])
-	}
-	if !strings.HasPrefix(lines[1], "    ") {
-		t.Errorf("continuation not aligned under the text: %q", lines[1])
-	}
-
-	// Plain indented paragraphs keep their indent on every line.
-	for _, l := range strings.Split(wrapText("    indented text here", 12), "\n") {
-		if !strings.HasPrefix(l, "    ") {
-			t.Errorf("indent lost: %q", l)
-		}
+	if strings.Index(lines[1], "navigate") != strings.Index(lines[2], "mark") {
+		t.Errorf("key columns not aligned:\n%q\n%q", lines[1], lines[2])
 	}
 }

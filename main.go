@@ -18,6 +18,7 @@ import (
 	"strings"
 
 	"github.com/alecthomas/kong"
+	"github.com/charmbracelet/x/term"
 
 	"github.com/OpenSlides/openslides-housekeeping/internal/askpass"
 	"github.com/OpenSlides/openslides-housekeeping/internal/cache"
@@ -115,6 +116,9 @@ func (c *CLI) engine(ctx context.Context) (*housekeeping.Engine, error) {
 type tuiCmd struct{}
 
 func (t tuiCmd) Run(ac appCtx, cli *CLI) error {
+	if !term.IsTerminal(os.Stdout.Fd()) || !term.IsTerminal(os.Stdin.Fd()) {
+		return fmt.Errorf("interactive TUI requires a terminal; use a CLI subcommand (check, prs, merge, sync, cache) or --help")
+	}
 	ctx := ac.Ctx
 	eng, err := cli.engine(ctx)
 	if err != nil {

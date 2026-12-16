@@ -5,7 +5,9 @@ import (
 	"strings"
 	"time"
 
-	"charm.land/lipgloss/v2"
+	"charm.land/bubbles/v2/key"
+	"charm.land/bubbles/v2/viewport"
+	"charm.land/bubbletea/v2"
 
 	"github.com/OpenSlides/openslides-housekeeping/internal/ghserv"
 )
@@ -16,8 +18,31 @@ type logKind int
 const (
 	logAction  logKind = iota // a user action (check, plan, sync, merge, …)
 	logRequest                // one GitHub API request
-	logInfo                   // free text (sync progress output)
+	logInfo                   // free text (sync/feature progress output)
 )
+
+// logFilter narrows which entries appear in the activity drawer.
+type logFilter int
+
+const (
+	logFilterAll logFilter = iota
+	logFilterActions
+	logFilterAPI
+	logFilterErrors
+)
+
+func (f logFilter) String() string {
+	switch f {
+	case logFilterActions:
+		return "actions"
+	case logFilterAPI:
+		return "api"
+	case logFilterErrors:
+		return "errors"
+	default:
+		return "all"
+	}
+}
 
 // logLine is one line of the activity log: active (still in flight, shown
 // with a spinner) or finished with its result.
@@ -32,30 +57,35 @@ type logLine struct {
 	at      time.Time
 }
 
-// activityLog collects the lines of the terminal-like activity window. It
-// lives in the shared UI (mutated from Update handlers and message
-// goroutines via logRequestMsg/logActionMsg/logInfoMsg) and renders itself
-// as a pane below the active tab.
+// activityLog collects the lines of the activity drawer and manages a
+// scrollable viewport with kind filtering and focus control.
 type activityLog struct {
-	open  bool
-	lines []logLine
-	byID  map[uint64]int // request ID -> index in lines
+	open       bool
+	focused    bool
+	filter     logFilter
+	followTail bool
+	lines      []logLine
+	byID       map[uint64]int // request ID -> index in lines
+	vp         viewport.Model
 }
 
-// maxLogLines bounds the retained history; the pane shows the tail.
+// maxLogLines bounds the retained history; older lines are trimmed FIFO.
 const maxLogLines = 500
 
-func newActivityLog() *activityLog {
-	return &activityLog{byID: map[uint64]int{}}
+func newActivityLog() activityLog {
+	vp := viewport.New()
+	vp.MouseWheelEnabled = true
+	return activityLog{
+		followTail: true,
+		byID:       map[uint64]int{},
+		vp:         vp,
+	}
 }
 
 // logRequestMsg carries one request event of the GitHub API.
 type logRequestMsg struct{ ev ghserv.RequestEvent }
 
-// logActionMsg starts or finishes an activity entry. Entries without Done
-// open an active line with the label; Done closes the newest active line
-// with that label and records the result. They are sent from the goroutine
-// that performs the action.
+// logActionMsg starts or finishes an activity entry.
 type logActionMsg struct {
 	label string
 	done  bool
@@ -63,15 +93,22 @@ type logActionMsg struct {
 	note  string
 }
 
-// logInfoMsg carries a free text line (sync progress output).
+// logInfoMsg carries a free text line (sync/feature progress output).
 type logInfoMsg string
 
-// progressLogf returns a logf that sends every formatted line to the
-// activity log as free text — for background work that reports through a
-// housekeeping style progress callback.
-func progressLogf(ui *UI) func(string, ...any) {
-	return func(format string, args ...any) {
-		ui.Send(logInfoMsg(fmt.Sprintf(format, args...)))
+// streamChanCmd reads a single item from ch and returns onItem(item), or
+// onClose() when ch closes. Callers re-arm streamChanCmd on each item for
+// non-blocking incremental streaming without recursion.
+func streamChanCmd[T any](ch <-chan T, onItem func(T) tea.Msg, onClose func() tea.Msg) tea.Cmd {
+	return func() tea.Msg {
+		item, ok := <-ch
+		if !ok {
+			if onClose != nil {
+				return onClose()
+			}
+			return nil
+		}
+		return onItem(item)
 	}
 }
 
@@ -101,7 +138,7 @@ func (l *activityLog) addRequest(ev ghserv.RequestEvent) {
 
 // addInfo records a free text line.
 func (l *activityLog) addInfo(text string) {
-	l.append(logLine{kind: logInfo, label: text, at: time.Now()})
+	l.append(logLine{kind: logInfo, label: text, ok: true, at: time.Now()})
 }
 
 // startAction opens an active action line.
@@ -133,22 +170,57 @@ func (l *activityLog) handleAction(msg logActionMsg) {
 	l.startAction(msg.label)
 }
 
+func (l *activityLog) clear() {
+	l.lines = nil
+	l.byID = map[uint64]int{}
+	l.followTail = true
+}
+
+func (l *activityLog) cycleFilter() {
+	l.filter = (l.filter + 1) % 4
+	l.followTail = true
+}
+
 func (l *activityLog) append(line logLine) {
 	l.lines = append(l.lines, line)
 	if line.active && line.kind == logRequest {
 		l.byID[line.id] = len(l.lines) - 1
 	}
 	if len(l.lines) > maxLogLines {
-		// Drop the oldest lines and rebuild the request index.
 		drop := len(l.lines) - maxLogLines
 		l.lines = append(l.lines[:0], l.lines[drop:]...)
 		l.byID = make(map[uint64]int, len(l.byID))
-		for i, line := range l.lines {
-			if line.active && line.kind == logRequest {
-				l.byID[line.id] = i
+		for i, ln := range l.lines {
+			if ln.active && ln.kind == logRequest {
+				l.byID[ln.id] = i
 			}
 		}
 	}
+}
+
+// filteredLines returns the subset of lines matching the active filter.
+func (l *activityLog) filteredLines() []logLine {
+	if l.filter == logFilterAll {
+		return l.lines
+	}
+	out := make([]logLine, 0, len(l.lines))
+	for _, ln := range l.lines {
+		switch l.filter {
+		case logFilterActions:
+			if ln.kind == logAction || ln.kind == logInfo {
+				out = append(out, ln)
+			}
+		case logFilterAPI:
+			if ln.kind == logRequest {
+				out = append(out, ln)
+			}
+		case logFilterErrors:
+			if !ln.active && ln.kind != logInfo && !ln.ok {
+				out = append(out, ln)
+			}
+		}
+	}
+	return out
 }
 
 // requestNote describes the outcome of a finished request.
@@ -179,16 +251,15 @@ func (l *activityLog) activeCount() int {
 	return n
 }
 
-// paneHeight returns the height of the activity pane (border included):
-// enough for the recent lines, but never more than half the available
-// content height and at least 3 lines.
+// paneHeight returns the height of the activity drawer (header included):
+// enough for the recent lines, capped at half the available content height.
 func (l *activityLog) paneHeight(avail int) int {
 	h := len(l.lines) + 2
 	if h > 12 {
 		h = 12
 	}
-	if h < 3 {
-		h = 3
+	if h < 4 {
+		h = 4
 	}
 	if half := avail / 2; h > half {
 		h = half
@@ -199,62 +270,130 @@ func (l *activityLog) paneHeight(avail int) int {
 	return h
 }
 
-// renderLogPane draws the activity window: a terminal-like box with a title
-// line and the most recent entries, in-flight ones animated with the given
-// spinner frame. bodyLines counts the content lines below the title.
-func renderLogPane(log *activityLog, width, bodyLines, spinnerIdx int) string {
-	frame := spinnerFrames[spinnerIdx%len(spinnerFrames)]
-
-	inner := width - 6 // border + padding
-	title := "activity"
-	if n := log.activeCount(); n > 0 {
-		title = fmt.Sprintf("activity · %d in flight", n)
-	}
-	var b strings.Builder
-	b.WriteString(styleDim.Render(title))
-	b.WriteString("\n")
-
-	start := len(log.lines) - bodyLines
-	if start < 0 {
-		start = 0
-	}
-	for i := start; i < len(log.lines); i++ {
-		line := log.lines[i]
-		text := lipgloss.NewStyle().MaxWidth(inner - 2).Render(line.label)
-		// Clamp the whole row to the pane's inner width: long notes would
-		// otherwise wrap inside the border and corrupt the box.
-		clamp := lipgloss.NewStyle().MaxWidth(inner)
-		var row string
+// Update handles navigation, filtering, clearing, and mouse wheel events when
+// the activity drawer is open.
+func (l activityLog) Update(msg tea.Msg) (activityLog, tea.Cmd) {
+	switch msg := msg.(type) {
+	case tea.KeyPressMsg:
 		switch {
-		case line.active:
-			row = styleAccent.Render(frame) + " " + text
-		case line.kind == logInfo:
-			row = styleDim.Render("  " + line.label)
-		default:
-			mark := styleErr.Render("✘")
-			if line.ok {
-				mark = styleOK.Render("✔")
-			}
-			suffix := ""
-			if line.note != "" {
-				suffix = " " + line.note
-			}
-			if line.elapsed > 0 {
-				suffix += styleDim.Render(" " + line.elapsed.Round(10*time.Millisecond).String())
-			}
-			row = mark + " " + text + suffix
+		case key.Matches(msg, logKeys.CycleFilter):
+			l.cycleFilter()
+			return l, nil
+		case key.Matches(msg, logKeys.Clear):
+			l.clear()
+			return l, nil
+		case key.Matches(msg, navKeys.Top):
+			l.followTail = false
+			l.vp.GotoTop()
+			return l, nil
+		case key.Matches(msg, navKeys.Bottom):
+			l.followTail = true
+			l.vp.GotoBottom()
+			return l, nil
 		}
-		b.WriteString(clamp.Render(row) + "\n")
+		var cmd tea.Cmd
+		l.vp, cmd = l.vp.Update(msg)
+		l.followTail = l.vp.AtBottom()
+		return l, cmd
+
+	case tea.MouseWheelMsg:
+		var cmd tea.Cmd
+		l.vp, cmd = l.vp.Update(msg)
+		l.followTail = l.vp.AtBottom()
+		return l, cmd
 	}
-	if len(log.lines) == 0 {
-		b.WriteString(styleDim.Render("no activity yet") + "\n")
+	return l, nil
+}
+
+// View renders the hairline-framed activity drawer using a scrollable
+// viewport for its entries.
+func (l *activityLog) View(th Theme, width, height int, spinnerFrame string) string {
+	if height <= 0 || width <= 0 {
+		return ""
+	}
+	inner := max(10, width-2)
+
+	title := fmt.Sprintf("Activity (%d)", len(l.lines))
+	if n := l.activeCount(); n > 0 {
+		title = fmt.Sprintf("Activity · %d in flight", n)
+	}
+	if l.filter != logFilterAll {
+		title += " · " + l.filter.String()
+	}
+	if l.focused {
+		title = th.Accent.Bold(true).Render("● " + title)
+	} else {
+		title = th.HeaderCell.Render(title)
 	}
 
-	box := lipgloss.NewStyle().
-		Border(lipgloss.RoundedBorder()).
-		BorderForeground(colorDim).
-		Padding(0, 1).
-		Width(width - 2).
-		Render(strings.TrimRight(b.String(), "\n"))
-	return box
+	hints := th.Dim.Render("[V focus · f filter · c clear · v close]")
+	if l.focused {
+		hints = th.Accent.Render("[focused: j/k scroll · f filter · c clear · esc/V exit]")
+	}
+	headerLeft := " " + title + " "
+	headerW := lipglossWidth(headerLeft) + lipglossWidth(hints) + 1
+	var header string
+	if headerW <= width {
+		fill := strings.Repeat("─", max(1, width-headerW))
+		hair := th.Hairline
+		if l.focused {
+			hair = th.Accent
+		}
+		header = headerLeft + hair.Render(fill) + " " + hints
+	} else {
+		header = clampLine(headerLeft+th.Hairline.Render(strings.Repeat("─", max(0, width-lipglossWidth(headerLeft)))), width)
+	}
+
+	bodyHeight := max(1, height-1)
+	l.vp.SetWidth(inner)
+	l.vp.SetHeight(bodyHeight)
+
+	filtered := l.filteredLines()
+	var rows []string
+	if len(filtered) == 0 {
+		msg := "no activity yet"
+		if len(l.lines) > 0 {
+			msg = "no entries match filter (" + l.filter.String() + ")"
+		}
+		rows = []string{th.Dim.Render("  " + msg)}
+	} else {
+		rows = make([]string, 0, len(filtered))
+		for _, line := range filtered {
+			rows = append(rows, formatLogLine(th, line, inner, spinnerFrame))
+		}
+	}
+
+	l.vp.SetContentLines(rows)
+	if l.followTail {
+		l.vp.GotoBottom()
+	}
+
+	var vpLines []string
+	for _, ln := range strings.Split(l.vp.View(), "\n") {
+		vpLines = append(vpLines, clampLine(" "+ln, width))
+	}
+	return fitLines(header+"\n"+strings.Join(vpLines, "\n"), height)
+}
+
+func formatLogLine(th Theme, line logLine, width int, spinnerFrame string) string {
+	text := truncate(line.label, max(10, width-16))
+	switch {
+	case line.active:
+		return clampLine(th.Accent.Render(spinnerFrame)+" "+text, width)
+	case line.kind == logInfo:
+		return clampLine(th.Dim.Render("  "+line.label), width)
+	default:
+		mark := th.Err.Render("✗")
+		if line.ok {
+			mark = th.OK.Render("✓")
+		}
+		suffix := ""
+		if line.note != "" {
+			suffix = " " + line.note
+		}
+		if line.elapsed > 0 {
+			suffix += th.Dim.Render(" " + line.elapsed.Round(10*time.Millisecond).String())
+		}
+		return clampLine(mark+" "+text+suffix, width)
+	}
 }

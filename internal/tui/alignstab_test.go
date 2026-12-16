@@ -5,11 +5,14 @@ import (
 	"strings"
 	"testing"
 
+	"charm.land/bubbletea/v2"
+
 	"github.com/OpenSlides/openslides-housekeeping/internal/housekeeping"
 )
 
 func TestPinMarkToggleAndScope(t *testing.T) {
-	tab := newAlignTab(nil)
+	tab := newAlignTab(testDeps(t))
+	tab.branches = []string{"main", "feature/vote"}
 	tab.cursor = "main"
 
 	goPin := housekeeping.Pin{Service: "openslides-search", Kind: housekeeping.PinGo}
@@ -19,13 +22,11 @@ func TestPinMarkToggleAndScope(t *testing.T) {
 	if n := tab.markedForBranch("main"); n != 1 {
 		t.Fatalf("marked on main = %d, want 1", n)
 	}
-	// Toggling the same pin again removes the mark.
 	tab.togglePinMarked(goPin)
 	if n := tab.markedForBranch("main"); n != 0 {
 		t.Fatalf("marked after untoggle = %d, want 0", n)
 	}
 
-	// Marks are per branch: another branch keeps its own set.
 	tab.togglePinMarked(goPin)
 	tab.togglePinMarked(metaPin)
 	tab.cursor = "feature/vote"
@@ -37,7 +38,6 @@ func TestPinMarkToggleAndScope(t *testing.T) {
 		t.Errorf("marked on feature/vote = %d, want 1", n)
 	}
 
-	// Clearing one branch leaves the other intact.
 	tab.clearMarksForBranch("main")
 	if n := tab.markedForBranch("main"); n != 0 {
 		t.Errorf("marked on main after clear = %d, want 0", n)
@@ -54,7 +54,6 @@ func TestFilterPlanItemsByMarks(t *testing.T) {
 		{Repo: "openslides-backend", Kind: housekeeping.PinGo},
 	}
 
-	// A nil marks map keeps every item.
 	if got := filterPlanItems(items, "main", nil); len(got) != 3 {
 		t.Fatalf("nil marks kept %d items, want 3", len(got))
 	}
@@ -64,14 +63,10 @@ func TestFilterPlanItemsByMarks(t *testing.T) {
 		pinMarkKey("main", "openslides-backend", housekeeping.PinGo): true,
 	}
 	got := filterPlanItems(items, "main", marks)
-	if len(got) != 2 {
-		t.Fatalf("marked filter kept %d items, want 2", len(got))
-	}
-	if got[0].Repo != "openslides-search" || got[1].Repo != "openslides-backend" {
+	if len(got) != 2 || got[0].Repo != "openslides-search" || got[1].Repo != "openslides-backend" {
 		t.Errorf("wrong items kept: %+v", got)
 	}
 
-	// Marks of another branch never match.
 	other := map[string]bool{
 		pinMarkKey("stable/4.3.x", "openslides-search", housekeeping.PinGo): true,
 	}
@@ -81,109 +76,142 @@ func TestFilterPlanItemsByMarks(t *testing.T) {
 }
 
 func TestAlignReloadBranches(t *testing.T) {
-	stub := newUIStub()
-	tab := newAlignTab(stub.ui)
+	tab := newAlignTab(testDeps(t))
 
-	// "r" re-collects the branch list: a branch added upstream only
-	// enters the list through this reload (the report refresh does not
-	// re-collect branches).
-	_, cmd := tab.Update(keyRune('r'))
+	_, cmd := tab.Update(keyRune('r'), false)
 	if cmd == nil {
 		t.Fatal("r did not dispatch a branch load")
 	}
 	if !tab.loading {
-		t.Error("reload did not set the loading flag")
+		t.Error("reload did not set loading flag")
 	}
-	if len(stub.statuses) == 0 || !strings.Contains(stub.statuses[0], "reloading") {
-		t.Errorf("statuses = %v, want a reloading hint", stub.statuses)
-	}
-	// The command itself is not executed (it needs a live engine).
 
-	// While loading, further reloads are ignored.
-	stub.statuses = nil
-	if _, cmd := tab.Update(keyRune('r')); cmd != nil {
+	_, cmd2 := tab.Update(keyRune('r'), false)
+	if cmd2 != nil {
 		t.Error("second reload dispatched while loading")
-	}
-	if len(stub.statuses) != 0 {
-		t.Errorf("guarded reload reported %v", stub.statuses)
 	}
 }
 
 func TestAlignCheckAllWhileLoading(t *testing.T) {
-	stub := newUIStub()
-	tab := newAlignTab(stub.ui)
+	tab := newAlignTab(testDeps(t))
 	tab.loading = true
 	tab.branches = []string{"main"}
 
-	// "a" is a branch sweep and must not race the initial list load.
-	if _, cmd := tab.Update(keyRune('a')); cmd != nil {
-		t.Error("check-all dispatched while the branch list was loading")
+	if _, cmd := tab.Update(keyRune('a'), false); cmd != nil {
+		t.Error("check-all dispatched while branch list was loading")
 	}
 }
 
-func TestAlignHelpCoversReload(t *testing.T) {
-	stub := newUIStub()
-	tab := newAlignTab(stub.ui)
-	if !strings.Contains(tab.Help(), "r: reload") {
-		t.Errorf("help omits reload: %q", tab.Help())
+func TestAlignOpenPRAndSendToSync(t *testing.T) {
+	tab := newAlignTab(testDeps(t))
+	tab.branches = []string{"main"}
+	tab.cursor = "main"
+	tab.reports["main"] = &housekeeping.BranchReport{
+		Branch: "main",
+		GoPins: []housekeeping.Pin{
+			{Service: "openslides-client", Kind: housekeeping.PinGo, SHA: "1111"},
+		},
 	}
-	tab.detail = true
-	if !strings.Contains(tab.Help(), "r: reload") {
-		t.Errorf("detail help omits reload: %q", tab.Help())
+	tab.prs["main"] = []housekeeping.OpenUpdatePR{
+		{Repo: "openslides-client", Number: 6805, Kind: housekeeping.PinGo, URL: "https://github.com/OpenSlides/openslides-client/pull/6805"},
+	}
+
+	// "o" opens the in-flight PR in browser.
+	_, cmd := tab.Update(keyRune('o'), false)
+	msg, ok := evalCmd(t, cmd).(openURLMsg)
+	if !ok || !strings.Contains(msg.url, "6805") {
+		t.Fatalf("o did not emit openURLMsg for PR #6805: %+v", msg)
+	}
+
+	// "S" sends branch to Sync tab.
+	_, cmd = tab.Update(keyRune('S'), false)
+	syncMsg, ok := evalCmd(t, cmd).(openInSyncMsg)
+	if !ok || syncMsg.branch != "main" {
+		t.Fatalf("S did not emit openInSyncMsg(main): %+v", syncMsg)
 	}
 }
 
-func TestAlignBranchOverflow(t *testing.T) {
-	stub := newUIStub()
-	tab := newAlignTab(stub.ui)
+func TestAlignSingularPluralMarkedGrammar(t *testing.T) {
+	tab := newAlignTab(testDeps(t))
+
+	_, cmd := tab.Update(syncItemMsg{branch: "main", marked: 1}, false)
+	sm := evalCmd(t, cmd).(statusMsg)
+	if !strings.Contains(sm.text, "1 marked pin needs") {
+		t.Errorf("singular grammar wrong: %q", sm.text)
+	}
+
+	_, cmd = tab.Update(syncItemMsg{branch: "main", marked: 2}, false)
+	sm = evalCmd(t, cmd).(statusMsg)
+	if !strings.Contains(sm.text, "2 marked pins need") {
+		t.Errorf("plural grammar wrong: %q", sm.text)
+	}
+}
+
+func TestAlignResponsiveNarrowAndOverflow(t *testing.T) {
+	th := NewTheme(true)
+	tab := newAlignTab(testDeps(t))
 	for i := 0; i < 20; i++ {
-		tab.branches = append(tab.branches, fmt.Sprintf("branch-%02d", i))
+		b := fmt.Sprintf("branch-%02d", i)
+		tab.branches = append(tab.branches, b)
 	}
-	out := tab.View(90, 8)
+	tab.cursor = "branch-00"
+	tab.reports["branch-00"] = &housekeeping.BranchReport{
+		Branch: "branch-00",
+		GoPins: []housekeeping.Pin{{Service: "openslides-client", Kind: housekeeping.PinGo, SHA: "abcdef123456"}},
+	}
+
+	out := tab.View(th, 90, 10)
 	if !strings.Contains(out, "more below") {
 		t.Errorf("clipped branch list shows no overflow hint:\n%s", out)
+	}
+
+	// Narrow < 84 collapses into single-pane drill-down.
+	narrowList := tab.View(th, 64, 12)
+	if strings.Contains(narrowList, "openslides-client") {
+		t.Errorf("narrow list mode rendered detail pane simultaneously:\n%s", narrowList)
+	}
+	_, _ = tab.Update(tea.KeyPressMsg{Code: tea.KeyEnter}, false)
+	narrowDetail := tab.View(th, 64, 12)
+	if !strings.Contains(narrowDetail, "openslides-client") || !strings.Contains(narrowDetail, "←") {
+		t.Errorf("narrow detail mode missing breadcrumb or pin:\n%s", narrowDetail)
 	}
 }
 
 func TestAlignPlanPromptBullets(t *testing.T) {
-	stub := newUIStub()
-	tab := newAlignTab(stub.ui)
+	tab := newAlignTab(testDeps(t))
 
-	// Bulk plan (p): one bullet per repo and pin kind.
-	_, _ = tab.Update(syncItemMsg{
+	_, cmd := tab.Update(syncItemMsg{
 		branch: "feature/zitadel",
 		items: []housekeeping.SyncItem{
 			{Repo: "openslides-client", Kind: housekeeping.PinMeta, Action: housekeeping.ActionCreatePR},
 			{Repo: "openslides-go", Kind: housekeeping.PinMeta, Action: housekeeping.ActionCreatePR},
 		},
-	})
-	if stub.confirmed != 1 {
-		t.Fatalf("confirmations = %d, want 1", stub.confirmed)
+	}, false)
+	cm, ok := evalCmd(t, cmd).(confirmRequestMsg)
+	if !ok {
+		t.Fatalf("expected confirmRequestMsg, got %T", cmd)
 	}
-	for _, want := range []string{
-		"create update PRs on feature/zitadel?",
-		"  • openslides-client (meta)",
-		"  • openslides-go (meta)",
-	} {
-		if !strings.Contains(stub.lastText, want) {
-			t.Errorf("confirmation misses %q:\n%s", want, stub.lastText)
+	if !strings.Contains(cm.req.Title, "create update PRs on feature/zitadel?") {
+		t.Errorf("confirm title = %q", cm.req.Title)
+	}
+	for _, want := range []string{"  • openslides-client (meta)", "  • openslides-go (meta)"} {
+		if !strings.Contains(cm.req.Body, want) {
+			t.Errorf("confirm body misses %q:\n%s", want, cm.req.Body)
 		}
 	}
-	stub.cancel()
+	_, _ = tab.Update(cm.req.OnCancel(), false)
 
-	// A single repo keeps the inline form.
-	stub2 := newUIStub()
-	tab.ui = stub2.ui
-	_, _ = tab.Update(syncItemMsg{
+	_, cmd2 := tab.Update(syncItemMsg{
 		branch: "feature/zitadel",
 		items: []housekeeping.SyncItem{
 			{Repo: "openslides-client", Branch: "feature/zitadel", Kind: housekeeping.PinMeta, Action: housekeeping.ActionCreatePR},
 		},
-	})
-	if strings.Contains(stub2.lastText, "•") {
-		t.Errorf("single repo got a bullet list: %q", stub2.lastText)
+	}, false)
+	cm2 := evalCmd(t, cmd2).(confirmRequestMsg)
+	if strings.Contains(cm2.req.Body, "•") {
+		t.Errorf("single repo got a bullet list: %q", cm2.req.Body)
 	}
-	if !strings.Contains(stub2.lastText, "feature/zitadel — openslides-client (meta)?") {
-		t.Errorf("single repo prompt changed shape: %q", stub2.lastText)
+	if !strings.Contains(cm2.req.Title, "feature/zitadel — openslides-client (meta)?") {
+		t.Errorf("single repo title changed shape: %q", cm2.req.Title)
 	}
 }

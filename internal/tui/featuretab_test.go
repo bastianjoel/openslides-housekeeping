@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -8,7 +9,6 @@ import (
 	"time"
 
 	"charm.land/bubbletea/v2"
-
 	"github.com/google/go-github/v93/github"
 
 	"github.com/OpenSlides/openslides-housekeeping/internal/config"
@@ -16,15 +16,11 @@ import (
 	"github.com/OpenSlides/openslides-housekeeping/internal/housekeeping"
 )
 
-// TestFeatureUpdateVerboseToggleNoRace is the -race regression guard for
-// the verbose snapshot: the event loop toggles Cfg.Verbose (the v key)
-// while update runs are in flight. Workers snapshot the flag when the run
-// starts and must never read the shared config from their own goroutine.
-// Before the snapshot fix this raced under -race.
+// TestFeatureUpdateVerboseToggleNoRace verifies that passing verbose bool
+// explicitly into startUpdate has zero data race even while a caller toggles
+// log state concurrently under -race.
 func TestFeatureUpdateVerboseToggleNoRace(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		// Fail fast: the flow only needs a worker goroutine that lives a
-		// little past the launch loop, so every answer is a 404.
 		w.WriteHeader(http.StatusNotFound)
 		_, _ = w.Write([]byte(`{"message": "Not Found"}`))
 	}))
@@ -37,34 +33,41 @@ func TestFeatureUpdateVerboseToggleNoRace(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	stub := newUIStub()
-	stub.ui.Eng = housekeeping.NewEngine(ghserv.NewWithClient(cfg, client), cfg)
-
 	const runs = 24
 	done := make(chan struct{}, runs)
-	stub.ui.Send = func(msg tea.Msg) {
-		if _, ok := msg.(featDoneMsg); ok {
-			done <- struct{}{}
-		}
+	deps := Deps{
+		Ctx: context.Background(),
+		Eng: housekeeping.NewEngine(ghserv.NewWithClient(cfg, client), cfg),
+		Cfg: cfg,
+		Send: func(msg tea.Msg) {
+			_ = msg
+		},
 	}
 
-	tab := newFeatureTab(stub.ui)
-	// Flip the flag on this ("event loop") goroutine while spawning runs:
-	// every worker must see the flag snapshotted on the event loop, never
-	// read the shared config from a runtime goroutine. The runs go into
-	// their own goroutines because startUpdate blocks on the first log
-	// pump — in the real app the runtime executes the command.
+	tab := newFeatureTab(deps)
+	logOpen := false
 	for i := 0; i < runs; i++ {
-		stub.ui.Cfg.Verbose = !stub.ui.Cfg.Verbose
-		verbose := stub.ui.Cfg.Verbose
+		logOpen = !logOpen
+		verbose := logOpen
 		go func() {
-			_ = tab.startUpdate([]housekeeping.FeatureBranch{{Repo: "OpenSlides", Name: "feature/vote"}}, verbose)
+			msg := tab.startUpdate([]housekeeping.FeatureBranch{{Repo: "OpenSlides", Name: "feature/vote"}}, verbose)
+			for sm, ok := msg.(featStreamMsg); ok; sm, ok = msg.(featStreamMsg) {
+				if _, isDone := sm.inner.(featDoneMsg); isDone {
+					done <- struct{}{}
+					return
+				}
+				next, more := <-sm.ch
+				if !more {
+					done <- struct{}{}
+					return
+				}
+				msg = featStreamMsg{ch: sm.ch, inner: next}
+			}
+			done <- struct{}{}
 		}()
 		time.Sleep(250 * time.Microsecond)
 	}
 
-	// Wait for the workers so a late race cannot slip past the detector
-	// after the test returns.
 	deadline := time.After(30 * time.Second)
 	for i := 0; i < runs; i++ {
 		select {
@@ -75,39 +78,130 @@ func TestFeatureUpdateVerboseToggleNoRace(t *testing.T) {
 	}
 }
 
-func TestFeatureUpdatePromptBullets(t *testing.T) {
-	stub := newUIStub()
-	tab := newFeatureTab(stub.ui)
-
-	// A single branch keeps the one-line form.
-	tab.requestUpdate([]housekeeping.FeatureBranch{
-		{Repo: "OpenSlides", Name: "feature/a", Behind: 2},
-	})
-	if stub.confirmed != 1 {
-		t.Fatalf("confirmations = %d, want 1", stub.confirmed)
+func extractStatusMsg(cmd tea.Cmd) *statusMsg {
+	if cmd == nil {
+		return nil
 	}
-	if strings.Contains(stub.lastText, "•") {
-		t.Errorf("single branch got a bullet list: %q", stub.lastText)
+	msg := cmd()
+	switch m := msg.(type) {
+	case statusMsg:
+		return &m
+	case tea.BatchMsg:
+		for _, c := range m {
+			if c == nil {
+				continue
+			}
+			if sm, ok := c().(statusMsg); ok {
+				return &sm
+			}
+		}
 	}
-	stub.cancel() // the flag goes up with the dialog; take it back down
+	return nil
+}
 
-	// Several branches list one bullet per repo/branch.
-	stub2 := newUIStub()
-	tab.ui = stub2.ui
-	tab.requestUpdate([]housekeeping.FeatureBranch{
+func TestFeatureDoneStatusErrorFlagRegression(t *testing.T) {
+	tab := newFeatureTab(testDeps(t))
+	tab.deps.Eng = nil
+
+	// Regression: all updates succeeding must emit isErr=false (not inverted).
+	_, cmd := tab.Update(featDoneMsg{
+		results: []housekeeping.FeatureUpdateResult{
+			{Repo: "OpenSlides", Branch: "feature/vote", OK: true, Message: "pushed"},
+		},
+	}, false)
+
+	gotStatus := extractStatusMsg(cmd)
+	if gotStatus == nil {
+		t.Fatal("no statusMsg emitted on featDoneMsg")
+	}
+	if gotStatus.isErr {
+		t.Errorf("all-ok featDoneMsg set isErr=true (status=%q)", gotStatus.text)
+	}
+
+	// Partial failure must emit isErr=true.
+	_, cmdFail := tab.Update(featDoneMsg{
+		results: []housekeeping.FeatureUpdateResult{
+			{Repo: "OpenSlides", Branch: "feature/vote", OK: true},
+			{Repo: "openslides-client", Branch: "feature/vote", OK: false, Message: "conflict"},
+		},
+	}, false)
+	failStatus := extractStatusMsg(cmdFail)
+	if failStatus == nil || !failStatus.isErr {
+		t.Errorf("partial failure featDoneMsg did not set isErr=true: %+v", failStatus)
+	}
+}
+
+func TestFeatureMultiSelectAndPushConfirmFIFO(t *testing.T) {
+	tab := newFeatureTab(testDeps(t))
+	tab.branches = []housekeeping.FeatureBranch{
 		{Repo: "OpenSlides", Name: "feature/a", Behind: 2},
 		{Repo: "openslides-client", Name: "feature/b", Behind: 1},
-	})
-	if stub2.confirmed != 1 {
-		t.Fatalf("confirmations = %d, want 1", stub2.confirmed)
 	}
+	tab.cursor = tab.branches[0].Key()
+
+	// Mark first branch, move down, mark second branch.
+	_, _ = tab.Update(keyRune(' '), false)
+	_, _ = tab.Update(keyRune('j'), false)
+	_, _ = tab.Update(keyRune(' '), false)
+	if len(tab.marked) != 2 {
+		t.Fatalf("marked = %d, want 2", len(tab.marked))
+	}
+
+	// u updates both marked branches with bullet list confirmation.
+	_, cmd := tab.Update(keyRune('u'), false)
+	cm := evalCmd(t, cmd).(confirmRequestMsg)
+	for _, want := range []string{"2 branches", "  • OpenSlides/feature/a", "  • openslides-client/feature/b"} {
+		if !strings.Contains(cm.req.Title+"\n"+cm.req.Body, want) {
+			t.Errorf("multi-select confirm misses %q", want)
+		}
+	}
+	_, _ = tab.Update(cm.req.OnCancel(), false)
+
+	// Push confirm emits destructive confirmRequestMsg routed through root FIFO queue.
+	reply := make(chan bool, 1)
+	_, pushCmd := tab.Update(featPushConfirmMsg{repo: "OpenSlides", branch: "feature/a", sha: "abcdef123456", reply: reply}, false)
+	pushCM := evalCmd(t, pushCmd).(confirmRequestMsg)
+	if !pushCM.req.Destructive || pushCM.req.ConfirmLabel != "Push" {
+		t.Errorf("push confirm = %+v, want Destructive Push", pushCM.req)
+	}
+	pushCM.req.OnConfirm()
+	if !<-reply {
+		t.Error("push OnConfirm did not send true")
+	}
+}
+
+func TestFeatureTabViewRenders(t *testing.T) {
+	th := NewTheme(true)
+	tab := newFeatureTab(testDeps(t))
+	tab.branches = []housekeeping.FeatureBranch{
+		{Repo: "OpenSlides", Name: "feature/vote", Head: "2222222222222222222222222222222222222222", Behind: 3, Ahead: 1},
+		{Repo: "openslides-client", Name: "feature/vote", Head: "2222222222222222222222222222222222222222"},
+		{Repo: "openslides-backend", Name: "feature/gone", Head: "2222222222222222222222222222222222222222",
+			LastCommit: time.Now().Add(-2 * tab.deps.Cfg.StaleAfter)},
+	}
+	tab.results = []housekeeping.FeatureUpdateResult{
+		{Repo: "OpenSlides", Branch: "feature/vote", OK: true, Message: "pushed", PRURL: "https://example.test/pr/1"},
+	}
+
+	out := tab.View(th, 100, 30)
 	for _, want := range []string{
-		"2 branches",
-		"  • OpenSlides/feature/a",
-		"  • openslides-client/feature/b",
+		"feature/vote", "↓3 ↑1 behind", "pushed", "RESULTS",
+		"FEATURE/VOTE · 2 REPOS",
+		"1 stale hidden (s)",
 	} {
-		if !strings.Contains(stub2.lastText, want) {
-			t.Errorf("confirmation misses %q:\n%s", want, stub2.lastText)
+		if !strings.Contains(out, want) {
+			t.Errorf("view misses %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "feature/gone") {
+		t.Errorf("hidden stale branch rendered:\n%s", out)
+	}
+
+	tab.showStale = true
+	out = tab.View(th, 100, 30)
+	for _, want := range []string{"STALE · NO CHANGES FOR", "feature/gone"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("revealed view misses %q:\n%s", want, out)
 		}
 	}
 }
