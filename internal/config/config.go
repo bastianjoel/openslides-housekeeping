@@ -53,11 +53,13 @@ type Config struct {
 	// MergeMethod is preferred: "squash", "rebase" or "merge".
 	MergeMethod string
 	// StaleAfter is how long a branch may live without new commits before
-	// the Pins pane lists it under "stale".
+	// the Pins pane lists it under "stale" and the Feature Update pane
+	// hides it behind the stale toggle (s).
 	StaleAfter time.Duration
-	// FeaturePrefix selects the feature branches of the main repo the
-	// Feature Update pane works on: branches with this prefix are listed
-	// and can be updated to the current main.
+	// FeaturePrefix selects the feature branches the Feature Update pane
+	// works on, in the main repo and its submodule repos: branches with
+	// this prefix are listed (tagged with their repo) and can be updated
+	// to the current main.
 	FeaturePrefix string
 	// FeatureWaitTimeout is how long a feature update waits for the CI of
 	// its merge PR before giving up (the merge commit is then not pushed).

@@ -56,7 +56,9 @@ func TestFeatureUpdateVerboseToggleNoRace(t *testing.T) {
 	for i := 0; i < runs; i++ {
 		stub.ui.Cfg.Verbose = !stub.ui.Cfg.Verbose
 		verbose := stub.ui.Cfg.Verbose
-		go func() { _ = tab.startUpdate([]string{"feature/vote"}, verbose) }()
+		go func() {
+			_ = tab.startUpdate([]housekeeping.FeatureBranch{{Repo: "OpenSlides", Name: "feature/vote"}}, verbose)
+		}()
 		time.Sleep(250 * time.Microsecond)
 	}
 

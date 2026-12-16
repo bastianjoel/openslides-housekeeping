@@ -3,6 +3,7 @@ package tui
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"charm.land/bubbletea/v2"
 
@@ -214,10 +215,13 @@ func TestFeatureUpdateGuards(t *testing.T) {
 	}
 
 	// With branches: the confirmation opens and running goes up immediately
-	// (so a second run cannot start while the dialog waits).
+	// (so a second run cannot start while the dialog waits). feature/gone
+	// is stale (no commits for StaleAfter) and hidden by default.
 	tab.branches = []housekeeping.FeatureBranch{
-		{Name: "feature/vote", Behind: 3},
-		{Name: "feature/other"},
+		{Repo: "OpenSlides", Name: "feature/vote", Behind: 3},
+		{Repo: "OpenSlides", Name: "feature/other"},
+		{Repo: "openslides-client", Name: "feature/gone", Behind: 5,
+			LastCommit: time.Now().Add(-2 * tab.ui.Cfg.StaleAfter)},
 	}
 	_, _ = tab.Update(keyRune('x'))
 	if stub.confirmed != 1 {
@@ -236,8 +240,9 @@ func TestFeatureUpdateGuards(t *testing.T) {
 		t.Fatal("second update confirmation opened while running")
 	}
 
-	// u updates only the branches that are behind: feature/other is up to
-	// date, so the confirmation names feature/vote alone.
+	// u updates only the visible branches that are behind: feature/other is
+	// up to date and feature/gone is stale (hidden), so the confirmation
+	// names feature/vote alone.
 	stub.cancel()
 	if tab.running {
 		t.Error("running stuck after cancel")
@@ -246,28 +251,71 @@ func TestFeatureUpdateGuards(t *testing.T) {
 	if stub.confirmed != 2 {
 		t.Fatalf("confirmations = %d, want 2", stub.confirmed)
 	}
-	if !strings.Contains(stub.lastText, "feature/vote") || strings.Contains(stub.lastText, "feature/other") {
-		t.Errorf("confirmation text = %q, want only the behind branch", stub.lastText)
+	if !strings.Contains(stub.lastText, "feature/vote") ||
+		strings.Contains(stub.lastText, "feature/other") ||
+		strings.Contains(stub.lastText, "feature/gone") {
+		t.Errorf("confirmation text = %q, want only the visible behind branch", stub.lastText)
 	}
 	stub.cancel()
+
+	// s reveals the stale branches; u then includes the stale behind branch.
+	_, _ = tab.Update(keyRune('s'))
+	if !tab.showStale {
+		t.Fatal("s did not reveal the stale branches")
+	}
+	_, _ = tab.Update(keyRune('u'))
+	if stub.confirmed != 3 {
+		t.Fatalf("confirmations = %d, want 3", stub.confirmed)
+	}
+	if !strings.Contains(stub.lastText, "feature/gone") {
+		t.Errorf("confirmation text = %q, want the revealed stale branch", stub.lastText)
+	}
+	stub.cancel()
+
+	// Hiding again reports how many are hidden.
+	_, _ = tab.Update(keyRune('s'))
+	if tab.showStale {
+		t.Fatal("s did not hide the stale branches again")
+	}
+	if len(stub.statuses) == 0 || !strings.Contains(stub.statuses[len(stub.statuses)-1], "hidden") {
+		t.Errorf("statuses = %v, want the hidden-stale report", stub.statuses)
+	}
 }
 
 func TestFeatureTabViewRenders(t *testing.T) {
 	stub := newUIStub()
 	tab := newFeatureTab(stub.ui)
 	tab.branches = []housekeeping.FeatureBranch{
-		{Name: "feature/vote", Head: "2222222222222222222222222222222222222222", Behind: 3, Ahead: 1},
-		{Name: "feature/other", Head: "2222222222222222222222222222222222222222"},
+		{Repo: "OpenSlides", Name: "feature/vote", Head: "2222222222222222222222222222222222222222", Behind: 3, Ahead: 1},
+		{Repo: "openslides-client", Name: "feature/vote", Head: "2222222222222222222222222222222222222222"},
+		{Repo: "openslides-backend", Name: "feature/gone", Head: "2222222222222222222222222222222222222222",
+			LastCommit: time.Now().Add(-2 * tab.ui.Cfg.StaleAfter)},
 	}
 	tab.results = []housekeeping.FeatureUpdateResult{
-		{Branch: "feature/vote", OK: true, Message: "pushed", PRURL: "https://example.test/pr/1"},
+		{Repo: "OpenSlides", Branch: "feature/vote", OK: true, Message: "pushed", PRURL: "https://example.test/pr/1"},
 	}
 	tab.logs = []string{"hello", "world"}
 
 	out := tab.View(100, 30)
-	for _, want := range []string{"feature/vote", "3 behind", "pushed", "FEATURE BRANCHES"} {
+	for _, want := range []string{
+		"feature/vote", "3 behind", "pushed", "FEATURE BRANCHES",
+		"FEATURE/VOTE · 2 REPOS", // grouped by branch name
+		"stale: 1 hidden",        // stale category hidden by default
+	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("view misses %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "feature/gone") {
+		t.Errorf("hidden stale branch rendered:\n%s", out)
+	}
+
+	// Revealing the stale branches shows the category header and the row.
+	tab.showStale = true
+	out = tab.View(100, 30)
+	for _, want := range []string{"STALE · NO CHANGES FOR", "feature/gone"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("revealed view misses %q:\n%s", want, out)
 		}
 	}
 }

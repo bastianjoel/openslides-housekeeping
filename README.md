@@ -215,15 +215,22 @@ Run `openslides-housekeeping` (no arguments). Four panes, switchable with
   repo that lags on both pins), `x` executes (with confirmation), `i` edits a
   field, `v` toggles verbose logging (every git/go command and its output
   appears in the progress log — useful for long syncs).
-- **Feature Update** — all `feature/*` branches with their ahead/behind
-  state relative to `main`. `j/k` select, `x` updates the selected branch
-  and `u` all branches behind, each with confirmation: the tool merges
-  `main` into the branch server side on your fork, opens (or reuses) the
-  fork PR, waits for the CI of the merge commit, asks once more and only
-  then pushes the merge commit to the org feature branch (fast-forward
-  only — no force). Conflicts, red CI or a declined confirmation stop the
-  update before anything is written to the org repo. `r` refreshes the
-  list, `o` opens the PR of the last result, `v` toggles the log.
+- **Feature Update** — all `feature/*` branches of the main repo **and its
+  submodule repos** (e.g. `feature/vote` in openslides-client) with their
+  ahead/behind state relative to `main`, tagged with their repo and grouped
+  by branch name. Stale branches (no commits for `stale_after`, default
+  90 days) stay hidden so they do not clutter the list or sneak into
+  "update all"; `s` reveals them. `j/k` select, `x` updates the selected
+  branch and `u` all visible branches behind, each with confirmation: the
+  tool merges `main` into the branch locally (in a throwaway clone), opens
+  (or reuses) the fork PR, waits for the CI of the merge commit, asks once
+  more and only then pushes the merge commit to the org feature branch
+  (fast-forward only — no force). Trivial conflicts resolve on their own:
+  a meta submodule pin keeps the feature side (aligning pins is the sync's
+  job) and generated files are regenerated from it in openslides-go.
+  Manual conflicts, red CI or a declined confirmation stop the update
+  before anything is written to the org repo. `r` refreshes the list, `o`
+  opens the PR of the last result, `v` toggles the log.
 - **SSH passphrases** — when a sync step needs to push over SSH and your
   key is passphrase-protected, the TUI shows a passphrase prompt inline
   (type it in, `enter` confirms, `esc` cancels). No agent required.

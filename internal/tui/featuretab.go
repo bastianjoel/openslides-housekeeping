@@ -12,18 +12,30 @@ import (
 	"github.com/OpenSlides/openslides-housekeeping/internal/housekeeping"
 )
 
-// featureTab lists the feature/* branches of the main repo and updates them
-// to the current main: merge main into the branch (server side, on the
-// fork), open the fork PR, wait for the CI and push the merge commit to the
-// org feature branch.
+// featureTab lists the feature/* branches of the main repo and its
+// submodule repos and updates them to the current main: merge main into the
+// branch locally (auto-resolving the trivial conflicts), force-push the
+// merge to the fork branch, open the fork PR, wait for the CI and push the
+// merge commit to the org feature branch.
+// featRow is one line of the branch list. Header rows (group labels and the
+// stale category) carry a label and are skipped by the cursor.
+type featRow struct {
+	fb     housekeeping.FeatureBranch // zero on header rows
+	header bool
+	label  string
+}
+
 type featureTab struct {
 	ui *UI
 
 	branches []housekeeping.FeatureBranch
-	cursor   string // branch under the cursor ("" = first)
-	loading  bool
-	err      string
-	updated  time.Time
+	cursor   string // branch key under the cursor ("" = first visible)
+	// showStale reveals the stale branches (no commits for StaleAfter),
+	// which are hidden by default so "update all" skips them.
+	showStale bool
+	loading   bool
+	err       string
+	updated   time.Time
 
 	running bool
 	// runningWhat names the run for the InfoLabel (first branch or count).
@@ -52,6 +64,7 @@ type featDoneMsg struct {
 // passed and the merge commit is ready to be pushed to the org repo. The
 // engine goroutine blocks on reply until the user answers.
 type featPushConfirmMsg struct {
+	repo   string
 	branch string
 	sha    string
 	reply  chan bool
@@ -64,7 +77,8 @@ type featPushRetryMsg featPushConfirmMsg
 func (t *featureTab) Name() string { return "Feature Update" }
 
 func (t *featureTab) Help() string {
-	return "j/k: branch · x: update · u: update all behind · r: refresh · o: open PR · v: log(" + onOff(t.ui.Log.open) + ")"
+	return "j/k: branch · x: update · u: update all behind · r: refresh · o: open PR · s: stale(" +
+		onOff(t.showStale) + ") · v: log(" + onOff(t.ui.Log.open) + ")"
 }
 
 func (t *featureTab) InterceptsKeys() bool { return false }
@@ -106,48 +120,130 @@ func loadFeatureBranches(ui *UI) tea.Cmd {
 	}
 }
 
-// selectedBranch returns the branch under the cursor (or the first one).
-func (t *featureTab) selectedBranch() string {
+// isStale reports whether the branch had no commits for StaleAfter.
+// Branches whose head time is unknown stay unclassified (active).
+func (t *featureTab) isStale(b housekeeping.FeatureBranch) bool {
+	return !b.LastCommit.IsZero() && time.Since(b.LastCommit) > t.ui.Cfg.StaleAfter
+}
+
+// buildRows returns the visible list in display order: the active branches
+// grouped by branch name, then — when stale branches are shown — the stale
+// category under its own header.
+func (t *featureTab) buildRows() []featRow {
+	var active, stale []housekeeping.FeatureBranch
 	for _, b := range t.branches {
-		if b.Name == t.cursor {
-			return b.Name
+		if t.isStale(b) {
+			stale = append(stale, b)
+		} else {
+			active = append(active, b)
 		}
 	}
-	if len(t.branches) > 0 {
-		return t.branches[0].Name
+	var rows []featRow
+	rows = appendGrouped(rows, active)
+	if t.showStale && len(stale) > 0 {
+		rows = append(rows, featRow{
+			header: true,
+			label:  "STALE · no changes for " + staleAgeLabel(t.ui.Cfg.StaleAfter),
+		})
+		rows = appendGrouped(rows, stale)
 	}
-	return ""
+	return rows
+}
+
+// appendGrouped appends the branches as rows, grouped by branch name: a
+// group spanning more than one repo gets a header line, single-repo
+// branches stay plain rows.
+func appendGrouped(rows []featRow, branches []housekeeping.FeatureBranch) []featRow {
+	for i := 0; i < len(branches); {
+		j := i + 1
+		for j < len(branches) && branches[j].Name == branches[i].Name {
+			j++
+		}
+		if j-i > 1 {
+			rows = append(rows, featRow{
+				header: true,
+				label:  fmt.Sprintf("%s · %d repos", branches[i].Name, j-i),
+			})
+		}
+		for _, b := range branches[i:j] {
+			rows = append(rows, featRow{fb: b})
+		}
+		i = j
+	}
+	return rows
+}
+
+// hiddenStale counts the stale branches that are currently hidden.
+func (t *featureTab) hiddenStale() int {
+	if t.showStale {
+		return 0
+	}
+	var n int
+	for _, b := range t.branches {
+		if t.isStale(b) {
+			n++
+		}
+	}
+	return n
+}
+
+// selectedFB returns the branch under the cursor, falling back to the
+// first visible one (the cursor may point into a hidden category).
+func (t *featureTab) selectedFB() housekeeping.FeatureBranch {
+	rows := t.buildRows()
+	for _, r := range rows {
+		if !r.header && r.fb.Key() == t.cursor {
+			return r.fb
+		}
+	}
+	for _, r := range rows {
+		if !r.header {
+			return r.fb
+		}
+	}
+	return housekeeping.FeatureBranch{}
 }
 
 func (t *featureTab) moveCursor(delta int) {
-	if len(t.branches) == 0 {
+	rows := t.buildRows()
+	if len(rows) == 0 {
 		return
 	}
-	idx := 0
-	if cur := t.selectedBranch(); cur != "" {
-		for i, b := range t.branches {
-			if b.Name == cur {
-				idx = i
-				break
-			}
+	idx := -1
+	for i, r := range rows {
+		if !r.header && r.fb.Key() == t.cursor {
+			idx = i
+			break
 		}
 	}
-	idx += delta
 	if idx < 0 {
-		idx = 0
+		for _, r := range rows {
+			if !r.header {
+				t.cursor = r.fb.Key()
+				return
+			}
+		}
+		return
 	}
-	if idx >= len(t.branches) {
-		idx = len(t.branches) - 1
+	for {
+		idx += delta
+		if idx < 0 || idx >= len(rows) {
+			return
+		}
+		if !rows[idx].header {
+			t.cursor = rows[idx].fb.Key()
+			return
+		}
 	}
-	t.cursor = t.branches[idx].Name
 }
 
-// behindBranches returns the branches that miss commits from main.
+// behindBranches returns the visible branches that miss commits from main
+// (stale branches join only once they are shown).
 func (t *featureTab) behindBranches() []housekeeping.FeatureBranch {
 	var out []housekeeping.FeatureBranch
-	for _, b := range t.branches {
-		if !b.UpToDate() {
-			out = append(out, b)
+	for _, r := range t.buildRows() {
+		if !r.header && !r.fb.UpToDate() {
+			out = append(out, r.fb)
 		}
 	}
 	return out
@@ -165,8 +261,8 @@ func (t *featureTab) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		t.err = ""
 		t.branches = msg.branches
 		t.updated = time.Now()
-		if t.selectedBranch() == "" && len(t.branches) > 0 {
-			t.cursor = t.branches[0].Name
+		if t.selectedFB().Name == "" && len(t.branches) > 0 {
+			t.cursor = t.branches[0].Key()
 		}
 		return nil, nil
 
@@ -196,10 +292,10 @@ func (t *featureTab) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return featPushRetryMsg(msg)
 			})
 		}
-		branch, sha, reply := msg.branch, msg.sha, msg.reply
+		repo, branch, sha, reply := msg.repo, msg.branch, msg.sha, msg.reply
 		t.ui.Confirm(
-			fmt.Sprintf("CI passed on %s. Push merge commit %s to %s/%s now?",
-				branch, housekeeping.ShortSHA(sha), t.ui.Cfg.Org, branch),
+			fmt.Sprintf("CI passed on %s/%s. Push merge commit %s to %s/%s/%s now?",
+				repo, branch, housekeeping.ShortSHA(sha), t.ui.Cfg.Org, repo, branch),
 			func() tea.Msg {
 				reply <- true
 				return nil
@@ -228,14 +324,22 @@ func (t *featureTab) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			t.loading = true
 			return nil, loadFeatureBranches(t.ui)
 		case "x":
-			name := t.selectedBranch()
-			if name == "" {
+			sel := t.selectedFB()
+			if sel.Name == "" {
 				return nil, nil
 			}
-			t.requestUpdate([]housekeeping.FeatureBranch{{Name: name}})
+			t.requestUpdate([]housekeeping.FeatureBranch{sel})
 			return nil, nil
 		case "u":
 			t.requestUpdate(t.behindBranches())
+			return nil, nil
+		case "s":
+			t.showStale = !t.showStale
+			if n := t.hiddenStale(); n > 0 {
+				t.ui.SetStatus(fmt.Sprintf("stale: %d hidden — s to show", n), false)
+			} else {
+				t.ui.SetStatus("showing stale branches", false)
+			}
 			return nil, nil
 		case "o":
 			t.openLatestPR()
@@ -254,16 +358,26 @@ func (t *featureTab) requestUpdate(branches []housekeeping.FeatureBranch) {
 		return
 	}
 	if len(branches) == 0 {
-		t.ui.SetStatus("no branch is behind main", false)
+		if n := t.hiddenStale(); n > 0 {
+			t.ui.SetStatus(fmt.Sprintf("no branch is behind main — stale: %d hidden (s to show)", n), false)
+		} else {
+			t.ui.SetStatus("no branch is behind main", false)
+		}
 		return
 	}
 
 	var names []string
 	for _, b := range branches {
-		names = append(names, b.Name)
+		names = append(names, b.Key())
 	}
-	text := fmt.Sprintf("Merge main into %s: fork PR, wait for the CI, then ask before pushing?",
-		strings.Join(names, ", "))
+	// A long list (update all behind) would overflow the dialog line; show
+	// how many plus the first few.
+	text := strings.Join(names, ", ")
+	if len(names) > 6 {
+		text = strings.Join(names[:6], ", ") +
+			fmt.Sprintf(", … (%d branches)", len(names))
+	}
+	confirm := fmt.Sprintf("Merge main into %s: fork PR, wait for the CI, then ask before pushing?", text)
 
 	t.running = true
 	t.runningWhat = names[0]
@@ -274,8 +388,8 @@ func (t *featureTab) requestUpdate(branches []housekeeping.FeatureBranch) {
 	// executes on a runtime goroutine, where the v key can flip it
 	// concurrently.
 	verbose := t.ui.Cfg.Verbose
-	t.ui.Confirm(text, func() tea.Msg {
-		return t.startUpdate(names, verbose)
+	t.ui.Confirm(confirm, func() tea.Msg {
+		return t.startUpdate(branches, verbose)
 	}, func() {
 		t.running = false
 	})
@@ -284,9 +398,9 @@ func (t *featureTab) requestUpdate(branches []housekeeping.FeatureBranch) {
 // startUpdate runs the engine over the branches in the background and
 // streams its logs into the tab (same pump pattern as the sync tab). The
 // verbose flag is snapshotted by the caller on the event loop.
-func (t *featureTab) startUpdate(branches []string, verbose bool) tea.Msg {
+func (t *featureTab) startUpdate(branches []housekeeping.FeatureBranch, verbose bool) tea.Msg {
 	eng := t.ui.Eng
-	logLabel := "feature update " + branches[0]
+	logLabel := "feature update " + branches[0].Key()
 	if len(branches) > 1 {
 		logLabel = fmt.Sprintf("feature update (%d branches)", len(branches))
 	}
@@ -296,21 +410,22 @@ func (t *featureTab) startUpdate(branches []string, verbose bool) tea.Msg {
 	go func() {
 		var results []housekeeping.FeatureUpdateResult
 		okCount := 0
-		for _, branch := range branches {
-			res, err := eng.UpdateFeatureBranch(context.Background(), branch, housekeeping.FeatureUpdateOptions{
+		for _, b := range branches {
+			res, err := eng.UpdateFeatureBranch(context.Background(), b.Repo, b.Name, housekeeping.FeatureUpdateOptions{
 				Verbose: verbose,
 				Progress: func(format string, args ...any) {
 					logs <- fmt.Sprintf(format, args...)
 				},
-				ConfirmPush: func(branch, sha string) bool {
+				ConfirmPush: func(repo, branch, sha string) bool {
 					reply := make(chan bool, 1)
-					t.ui.Send(featPushConfirmMsg{branch: branch, sha: sha, reply: reply})
+					t.ui.Send(featPushConfirmMsg{repo: repo, branch: branch, sha: sha, reply: reply})
 					return <-reply
 				},
 			})
 			if err != nil {
 				results = append(results, housekeeping.FeatureUpdateResult{
-					Branch:  branch,
+					Repo:    b.Repo,
+					Branch:  b.Name,
 					Message: err.Error(),
 					Stage:   "error",
 				})
@@ -345,17 +460,17 @@ func (t *featureTab) startUpdate(branches []string, verbose bool) tea.Msg {
 // openLatestPR opens the PR of the most recent result for the selected
 // branch (best effort).
 func (t *featureTab) openLatestPR() {
-	branch := t.selectedBranch()
-	if branch == "" {
+	sel := t.selectedFB()
+	if sel.Name == "" {
 		return
 	}
 	for i := len(t.results) - 1; i >= 0; i-- {
-		if t.results[i].Branch == branch && t.results[i].PRURL != "" {
+		if t.results[i].Repo == sel.Repo && t.results[i].Branch == sel.Name && t.results[i].PRURL != "" {
 			t.ui.browse(t.results[i].PRURL)
 			return
 		}
 	}
-	t.ui.SetStatus("no PR for "+branch+" yet", true)
+	t.ui.SetStatus("no PR for "+sel.Key()+" yet", true)
 }
 
 func (t *featureTab) View(width, height int) string {
@@ -374,23 +489,34 @@ func (t *featureTab) View(width, height int) string {
 		// Latest result per branch, as state tag behind the branch.
 		latest := map[string]housekeeping.FeatureUpdateResult{}
 		for _, r := range t.results {
-			latest[r.Branch] = r
+			latest[r.Repo+"/"+r.Branch] = r
 		}
 
-		b.WriteString(styleHeaderCell.Render(" BRANCH") + "\n")
-		for _, fb := range t.branches {
+		b.WriteString("  " + styleHeaderCell.Render(cell("REPO", 24)) + " " + styleHeaderCell.Render(cell("BRANCH", 26)) + "\n")
+		selKey := t.selectedFB().Key()
+		rows := t.buildRows()
+		if len(rows) == 0 {
+			b.WriteString(styleDim.Render("  no branches match") + "\n")
+		}
+		for _, row := range rows {
+			if row.header {
+				b.WriteString(styleDim.Render(strings.ToUpper(row.label)) + "\n")
+				continue
+			}
+			fb := row.fb
 			marker := "  "
-			if fb.Name == t.selectedBranch() {
+			if fb.Key() == selKey {
 				marker = styleCursor.Render("▸ ")
 			}
-			line := marker + cell(fb.Name, 30) + " " +
+			line := marker + styleDim.Render(cell(fb.Repo, 24)) + " " +
+				cell(fb.Name, 26) + " " +
 				styleDim.Render(cell(housekeeping.ShortSHA(fb.Head), 9)) + " "
 			if fb.UpToDate() {
 				line += styleOK.Render("up to date")
 			} else {
 				line += styleWarn.Render(fmt.Sprintf("%d behind main · %d ahead", fb.Behind, fb.Ahead))
 			}
-			if r, ok := latest[fb.Name]; ok {
+			if r, ok := latest[fb.Key()]; ok {
 				switch {
 				case r.OK:
 					line += "  " + styleOK.Render("✔ pushed")
@@ -401,6 +527,9 @@ func (t *featureTab) View(width, height int) string {
 				}
 			}
 			b.WriteString(line + "\n")
+		}
+		if n := t.hiddenStale(); n > 0 {
+			b.WriteString(styleDim.Render(fmt.Sprintf("  stale: %d hidden — s to show", n)) + "\n")
 		}
 		b.WriteString("\n")
 	}
@@ -421,7 +550,7 @@ func (t *featureTab) View(width, height int) string {
 			default:
 				line = styleOK.Render("✔ " + r.Message)
 			}
-			b.WriteString("  " + cell(r.Branch, 30) + " " + line + "\n")
+			b.WriteString("  " + styleDim.Render(cell(r.Repo, 24)) + " " + cell(r.Branch, 26) + " " + line + "\n")
 		}
 	} else if len(t.logs) > 0 {
 		b.WriteString(styleHeaderCell.Render(" LOG") + "\n")

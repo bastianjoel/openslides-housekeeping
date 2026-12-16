@@ -2,13 +2,13 @@ package housekeeping
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/OpenSlides/openslides-housekeeping/internal/ghserv"
@@ -21,24 +21,38 @@ const mainBranch = "main"
 // while waiting for the pipelines.
 const checkPollEvery = 30 * time.Second
 
-// FeatureBranch is a feature branch of the main repo with its state
-// relative to main, as listed by the Feature Update pane.
+// FeatureBranch is a feature branch (of the main repo or one of its
+// submodule repos) with its state relative to main, as listed by the
+// Feature Update pane.
 type FeatureBranch struct {
+	// Repo is the repository the branch lives in, without the org, e.g.
+	// "OpenSlides" or "openslides-client".
+	Repo string
 	// Name is the branch name, e.g. "feature/vote".
 	Name string
 	// Head is the commit SHA the branch points to.
 	Head string
+	// LastCommit is the committer time of Head, used to classify the branch
+	// as stale. Zero when it could not be resolved (then the branch is
+	// treated as active).
+	LastCommit time.Time
 	// Ahead is the number of commits the branch has that main lacks.
 	Ahead int
 	// Behind is the number of commits main has that the branch lacks.
 	Behind int
 }
 
+// Key identifies the branch across all repos ("repo/name"): the same branch
+// name can live in several repos.
+func (f FeatureBranch) Key() string { return f.Repo + "/" + f.Name }
+
 // UpToDate reports whether the branch already contains all of main.
 func (f FeatureBranch) UpToDate() bool { return f.Behind == 0 }
 
 // FeatureUpdateResult is the outcome of updating one feature branch.
 type FeatureUpdateResult struct {
+	// Repo is the repository the branch was updated in, without the org.
+	Repo string
 	// Branch is the feature branch that was updated.
 	Branch string
 	// OK reports whether the branch was pushed to the org repo.
@@ -50,6 +64,9 @@ type FeatureUpdateResult struct {
 	PRURL string
 	// MergeSHA is the merge commit that was pushed to the feature branch.
 	MergeSHA string
+	// Conflicts lists the paths of a manual merge conflict (conflicts that
+	// could not be resolved automatically); empty otherwise.
+	Conflicts []string
 	// Stage names where the update stopped: merge, pr, checks, confirm or
 	// push (empty when it completed).
 	Stage string
@@ -66,78 +83,150 @@ type FeatureUpdateOptions struct {
 	// ConfirmPush is asked once the CI passed, before the final push to the
 	// org repo. Returning false aborts the update before the push. It may be
 	// nil (then the push happens without asking, e.g. in tests).
-	ConfirmPush func(branch, sha string) bool
+	ConfirmPush func(repo, branch, sha string) bool
 	// WaitTimeout overrides cfg.FeatureWaitTimeout for the CI wait.
 	WaitTimeout time.Duration
 	// PollEvery overrides the CI poll interval (tests use a short one).
 	PollEvery time.Duration
 }
 
-// FeatureBranches lists the feature branches of the main repo (branches
-// with the configured FeaturePrefix) with their ahead/behind state relative
-// to main.
+// FeatureBranches lists the feature branches (branches with the configured
+// FeaturePrefix) of the main repo and all its submodule repos, with their
+// ahead/behind state relative to main and the head commit time (the stale
+// classification input). Results are ordered by branch name, then repo, so
+// the same feature branch across repos stays grouped. The same branch name
+// can live in several repos; every occurrence is listed with its Repo. A
+// submodule repo that cannot be inspected is skipped; a failure on the main
+// repo is an error.
 func (e *Engine) FeatureBranches(ctx context.Context) ([]FeatureBranch, error) {
-	all, err := e.gh.Branches(ctx, e.cfg.MainRepo)
+	repos, err := e.ScanRepos(ctx, mainBranch)
 	if err != nil {
-		return nil, err
+		// Without submodule knowledge fall back to the main repo only.
+		repos = []string{e.cfg.MainRepo}
 	}
 
-	var out []FeatureBranch
-	for _, name := range all {
-		if !strings.HasPrefix(name, e.cfg.FeaturePrefix) {
-			continue
-		}
-		ahead, behind, err := e.gh.CompareBranches(ctx, e.cfg.MainRepo, mainBranch, name)
+	type candidate struct{ repo, name string }
+	var candidates []candidate
+	for _, repo := range repos {
+		all, err := e.gh.Branches(ctx, repo)
 		if err != nil {
-			return nil, fmt.Errorf("compare %s with %s: %w", name, mainBranch, err)
+			if repo == e.cfg.MainRepo {
+				return nil, err
+			}
+			continue // a service repo we cannot inspect must not break the list
 		}
-		// The branch list is cached, so this is a map lookup, not an API
-		// call per branch.
-		sha, err := e.gh.BranchHead(ctx, e.cfg.MainRepo, name)
-		if err != nil {
-			return nil, err
+		for _, name := range all {
+			if strings.HasPrefix(name, e.cfg.FeaturePrefix) {
+				candidates = append(candidates, candidate{repo: repo, name: name})
+			}
 		}
-		out = append(out, FeatureBranch{
-			Name:   name,
-			Head:   sha,
-			Ahead:  ahead,
-			Behind: behind,
-		})
 	}
 
-	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	// The compares are the expensive part (one API call each, up to a few
+	// dozen across the repos), so they run concurrently like the PR scan.
+	var (
+		mu       sync.Mutex
+		firstErr error
+		wg       sync.WaitGroup
+		sem      = make(chan struct{}, 6)
+		out      = make([]FeatureBranch, 0, len(candidates))
+	)
+	for _, c := range candidates {
+		wg.Add(1)
+		go func(c candidate) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			fail := func(err error) {
+				mu.Lock()
+				if firstErr == nil {
+					firstErr = err
+				}
+				mu.Unlock()
+			}
+			ahead, behind, err := e.gh.CompareBranches(ctx, c.repo, mainBranch, c.name)
+			if err != nil {
+				fail(fmt.Errorf("compare %s with %s in %s: %w", c.name, mainBranch, c.repo, err))
+				return
+			}
+			// The branch list is cached, so this is a map lookup, not an
+			// API call per branch.
+			sha, err := e.gh.BranchHead(ctx, c.repo, c.name)
+			if err != nil {
+				fail(err)
+				return
+			}
+			// The head commit time classifies the branch as stale. Commits
+			// are immutable, so the date is served from the content cache;
+			// an unresolvable date only leaves the branch unclassified.
+			var last time.Time
+			if ts, err := e.gh.CommitDate(ctx, c.repo, sha); err == nil {
+				last = ts
+			}
+			mu.Lock()
+			out = append(out, FeatureBranch{
+				Repo:       c.repo,
+				Name:       c.name,
+				Head:       sha,
+				LastCommit: last,
+				Ahead:      ahead,
+				Behind:     behind,
+			})
+			mu.Unlock()
+		}(c)
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return nil, firstErr
+	}
+
+	// Grouped by branch name (the pane groups its rows by feature branch),
+	// repos in name order within a group.
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Name != out[j].Name {
+			return out[i].Name < out[j].Name
+		}
+		return out[i].Repo < out[j].Repo
+	})
 	return out, nil
 }
 
-// UpdateFeatureBranch brings one feature branch up to date with main,
-// following the manual workflow:
+// UpdateFeatureBranch brings one feature branch of the given repo (the main
+// repo or one of its submodule repos) up to date with main, following the
+// manual workflow:
 //
-//  1. merge main into the feature branch (server side, on the fork),
-//  2. the merge lives on the fork branch,
-//  3. open (or reuse) the PR fork:branch -> org:branch,
+//  1. merge main into the feature branch locally (git merge in a throwaway
+//     clone), auto-resolving the trivial conflicts: a meta submodule gitlink
+//     keeps the feature-side pin (aligning pins is the sync's job) and
+//     generated files keep the feature content and are regenerated from that
+//     pin in openslides-go,
+//  2. force-push the merge commit to the fork branch (scratch space for the
+//     PR),
+//  3. open (or reuse) the PR fork:branch -> repo:branch,
 //  4. wait until the CI of the merge commit passes,
-//  5. push the merge commit to the org feature branch (fast-forward only).
+//  5. push the merge commit to the repo feature branch (fast-forward only:
+//     the push runs without --force, so the server rejects anything else).
 //
-// Any step that cannot complete safely (conflict, red CI, declined
+// Any step that cannot complete safely (manual conflict, red CI, declined
 // confirmation, non-fast-forward push) stops the update without writing to
 // the org repo.
-func (e *Engine) UpdateFeatureBranch(ctx context.Context, branch string, opts FeatureUpdateOptions) (FeatureUpdateResult, error) {
-	res := FeatureUpdateResult{Branch: branch}
+func (e *Engine) UpdateFeatureBranch(ctx context.Context, repo, branch string, opts FeatureUpdateOptions) (FeatureUpdateResult, error) {
+	res := FeatureUpdateResult{Repo: repo, Branch: branch}
 	logf := opts.Progress
 	if logf == nil {
 		logf = func(string, ...any) {}
 	}
 
 	// 0. Is there anything to do?
-	mainSHA, err := e.gh.BranchHead(ctx, e.cfg.MainRepo, mainBranch)
+	mainSHA, err := e.gh.BranchHead(ctx, repo, mainBranch)
 	if err != nil {
 		return res, fmt.Errorf("resolve %s: %w", mainBranch, err)
 	}
-	branchSHA, err := e.gh.BranchHead(ctx, e.cfg.MainRepo, branch)
+	branchSHA, err := e.gh.BranchHead(ctx, repo, branch)
 	if err != nil {
 		return res, fmt.Errorf("resolve %s: %w", branch, err)
 	}
-	_, behind, err := e.gh.CompareBranches(ctx, e.cfg.MainRepo, mainBranch, branch)
+	_, behind, err := e.gh.CompareBranches(ctx, repo, mainBranch, branch)
 	if err != nil {
 		return res, fmt.Errorf("compare %s with %s: %w", branch, mainBranch, err)
 	}
@@ -151,51 +240,54 @@ func (e *Engine) UpdateFeatureBranch(ctx context.Context, branch string, opts Fe
 	logf("merging %s (%s, %d commit(s) behind) into %s",
 		mainBranch, ShortSHA(mainSHA), behind, branch)
 	if opts.DryRun {
-		logf("[dry-run] would merge %s into %s on the fork, run the PR CI and push %s to %s/%s",
-			mainBranch, branch, ShortSHA(mainSHA), e.cfg.Org, branch)
+		logf("[dry-run] would merge %s into %s locally, push the fork branch, run the PR CI and push %s to %s/%s/%s",
+			mainBranch, branch, ShortSHA(mainSHA), e.cfg.Org, repo, branch)
 		res.OK = true
 		res.Message = "dry run"
 		return res, nil
 	}
 
-	// 1./2. Merge main into the fork's feature branch. Forks have no branch
-	// protection and share the object store with the upstream repo, so the
-	// merge runs entirely server side.
-	login, err := e.gh.EnsureFork(ctx, e.cfg.MainRepo, func(format string, args ...any) {
+	// The merge runs in a throwaway clone of the org repo; the fork branch
+	// (step 2) and the org branch (step 5) are pushed from it. Nothing is
+	// written before the merge succeeded.
+	tmp, err := os.MkdirTemp("", "openslides-housekeeping-")
+	if err != nil {
+		return res, err
+	}
+	defer func() { _ = os.RemoveAll(tmp) }()
+	dir := filepath.Join(tmp, repo)
+
+	mergeSHA, conflicts, err := e.mergeMainLocally(ctx, repo, branch, dir, opts, logf)
+	if err != nil {
+		return res, err
+	}
+	if len(conflicts) > 0 {
+		res.Stage = "merge"
+		res.Conflicts = conflicts
+		res.Message = "merge conflict with " + mainBranch + " in " +
+			strings.Join(conflicts, ", ") + " — resolve it on the branch manually"
+		return res, nil
+	}
+	logf("  merge commit %s created locally", ShortSHA(mergeSHA))
+
+	// The fork branch is scratch space for the merge PR, so it is reset to
+	// the merge commit — created when missing, moved when stale or diverged.
+	login, err := e.gh.EnsureFork(ctx, repo, func(format string, args ...any) {
 		logf("  "+format, args...)
 	})
 	if err != nil {
 		return res, err
 	}
-	if err := e.mirrorForkBranch(ctx, login, branch, branchSHA, logf); err != nil {
-		return res, err
-	}
-
-	mergeSHA, already, err := e.gh.MergeBranches(ctx, login, e.cfg.MainRepo, branch, mainSHA,
-		"Merge "+mainBranch+" into "+branch)
-	if errors.Is(err, ghserv.ErrMergeConflict) {
-		res.Stage = "merge"
-		res.Message = "merge conflict with " + mainBranch + " — resolve it on the branch manually"
-		logf("  %s does not merge cleanly into %s: %v", mainBranch, branch, err)
-		return res, nil
-	}
-	if err != nil {
-		return res, err
-	}
-	if already {
-		// The fork branch already contains main (e.g. an earlier run merged
-		// but the push never happened): use its current head.
-		mergeSHA, err = e.gh.GetBranchSHA(ctx, login, e.cfg.MainRepo, branch)
-		if err != nil {
-			return res, err
-		}
-		logf("  fork branch already contains %s; using %s", mainBranch, ShortSHA(mergeSHA))
-	} else {
-		logf("  merge commit %s created on %s/%s", ShortSHA(mergeSHA), login, e.cfg.MainRepo)
+	sOpts := opts.syncOptions()
+	forkURL := e.cfg.RepoURL(login, repo)
+	logf("  pushing %s to %s/%s (fork branch)", ShortSHA(mergeSHA), login, branch)
+	if _, err := runGit(ctx, dir, sOpts, "push", "--force", forkURL,
+		"HEAD:refs/heads/"+branch); err != nil {
+		return res, fmt.Errorf("push fork branch %s/%s: %w", login, branch, err)
 	}
 
 	// 3. The PR runs the CI on the merge result.
-	prURL, err := e.ensureMergePR(ctx, login, branch, mergeSHA)
+	prURL, err := e.ensureMergePR(ctx, repo, login, branch, mergeSHA)
 	if err != nil {
 		res.Stage = "pr"
 		return res, err
@@ -203,7 +295,7 @@ func (e *Engine) UpdateFeatureBranch(ctx context.Context, branch string, opts Fe
 	res.PRURL = prURL
 
 	// 4. Wait for the pipelines of the merge commit.
-	summary, err := e.waitForFeatureChecks(ctx, mergeSHA, opts, logf)
+	summary, err := e.waitForFeatureChecks(ctx, repo, mergeSHA, opts, logf)
 	if err != nil {
 		res.Stage = "checks"
 		return res, err
@@ -221,53 +313,213 @@ func (e *Engine) UpdateFeatureBranch(ctx context.Context, branch string, opts Fe
 	}
 	logf("  CI passed (%d check(s))", summary.Total)
 
-	// 5. Push cleanly: a fast-forward of the org branch to the merge
-	// commit. Non-fast-forward pushes are rejected, so the branch history
-	// is only ever extended, never rewritten.
-	if opts.ConfirmPush != nil && !opts.ConfirmPush(branch, mergeSHA) {
+	// 5. Push cleanly: a fast-forward of the org branch to the merge commit.
+	// The push runs without --force, so a non-fast-forward is rejected
+	// server side and the branch history is only ever extended, never
+	// rewritten.
+	if opts.ConfirmPush != nil && !opts.ConfirmPush(repo, branch, mergeSHA) {
 		res.Stage = "confirm"
 		res.Message = "push declined"
 		logf("  push declined, %s stays at %s", branch, ShortSHA(branchSHA))
 		return res, nil
 	}
-	if err := e.pushFeatureBranch(ctx, login, branch, mergeSHA, opts); err != nil {
+	logf("  pushing %s to %s/%s/%s (fast-forward)", ShortSHA(mergeSHA), e.cfg.Org, repo, branch)
+	if _, err := runGit(ctx, dir, sOpts, "push", e.cfg.CloneURL(repo),
+		"HEAD:refs/heads/"+branch); err != nil {
 		res.Stage = "push"
-		return res, err
+		return res, fmt.Errorf("push %s to %s: %w", ShortSHA(mergeSHA), repo+"/"+branch, err)
 	}
 
 	res.OK = true
 	res.MergeSHA = mergeSHA
-	res.Message = "pushed to " + e.cfg.Org + "/" + branch
+	res.Message = "pushed to " + e.cfg.Org + "/" + repo + "/" + branch
 	logf("  %s is now up to date with %s (the PR closes automatically)", branch, mainBranch)
 	return res, nil
 }
 
-// mirrorForkBranch makes the fork's feature branch point at the upstream
-// head: created when missing, moved when stale. The fork branch is scratch
-// space for the merge PR, so a diverged head is reset (its content is
-// reproducible from the upstream branches).
-func (e *Engine) mirrorForkBranch(ctx context.Context, login, branch, branchSHA string, logf func(string, ...any)) error {
-	forkSHA, err := e.gh.GetBranchSHA(ctx, login, e.cfg.MainRepo, branch)
-	switch {
-	case errors.Is(err, ghserv.ErrNotFound):
-		logf("  creating %s/%s at %s", login, branch, ShortSHA(branchSHA))
-		return e.gh.CreateBranchRef(ctx, login, e.cfg.MainRepo, branch, branchSHA)
-	case err != nil:
-		return err
-	case forkSHA == branchSHA:
-		return nil
-	default:
-		logf("  resetting fork branch %s from %s to %s", branch, ShortSHA(forkSHA), ShortSHA(branchSHA))
-		return e.gh.UpdateBranchRef(ctx, login, e.cfg.MainRepo, branch, branchSHA, true)
+// syncOptions maps the update options onto the git/go helpers of the sync
+// tab (the fields carry over 1:1).
+func (o FeatureUpdateOptions) syncOptions() SyncOptions {
+	return SyncOptions{DryRun: o.DryRun, Verbose: o.Verbose, Progress: o.Progress}
+}
+
+// mergeMainLocally clones repo from the org into dir (a blobless clone: the
+// full commit graph is needed for the merge, the file contents arrive on
+// demand), merges origin/main into the feature branch and returns the merge
+// commit SHA.
+//
+// The trivial conflicts are resolved automatically:
+//
+//   - a submodule gitlink conflict keeps the feature-side pin — aligning the
+//     pins with main is the sync's job, and the branch (together with its
+//     meta feature branch) is built on that pin;
+//   - a generated-file conflict ("Code generated … DO NOT EDIT" header on
+//     either side) keeps the feature content; in openslides-go the meta
+//     submodule is then checked out at the feature pin and the generators
+//     run, so the generated files match it.
+//
+// Remaining (manual) conflicts abort the merge and are returned as paths:
+// the clone — and with it the forks — stay untouched.
+func (e *Engine) mergeMainLocally(ctx context.Context, repo, branch, dir string, opts FeatureUpdateOptions, logf func(string, ...any)) (mergeSHA string, conflicts []string, err error) {
+	if _, err := exec.LookPath("git"); err != nil {
+		return "", nil, fmt.Errorf("git is required for the feature merge: %w", err)
 	}
+	sOpts := opts.syncOptions()
+
+	logf("  cloning %s/%s to merge %s locally", e.cfg.Org, repo, mainBranch)
+	if _, err := runGit(ctx, filepath.Dir(dir), sOpts, "clone",
+		"--filter=blob:none", "--no-checkout", "--single-branch", "--branch", branch,
+		e.cfg.CloneURL(repo), dir); err != nil {
+		return "", nil, err
+	}
+	// The single-branch clone only fetched the feature branch; main comes in
+	// as an explicit refspec so the merge has both sides.
+	if _, err := runGit(ctx, dir, sOpts, "fetch", "--filter=blob:none", "origin",
+		"+refs/heads/"+mainBranch+":refs/remotes/origin/"+mainBranch); err != nil {
+		return "", nil, fmt.Errorf("fetch %s: %w", mainBranch, err)
+	}
+	if _, err := runGit(ctx, dir, sOpts, "checkout", "-B", branch, "origin/"+branch); err != nil {
+		return "", nil, err
+	}
+
+	_, mergeErr := runGit(ctx, dir, sOpts, "merge", "-m",
+		"Merge "+mainBranch+" into "+branch, "origin/"+mainBranch)
+	if mergeErr == nil {
+		sha, err := gitHeadSHA(ctx, dir, sOpts)
+		return sha, nil, err
+	}
+
+	// The merge conflicted: classify the unmerged paths.
+	unmerged, err := unmergedPaths(ctx, dir, sOpts)
+	if err != nil {
+		return "", nil, err
+	}
+	if len(unmerged) == 0 {
+		// Not a conflict — surface the merge failure as is.
+		return "", nil, mergeErr
+	}
+	var gitlinks, generated, manual []string
+	for _, u := range unmerged {
+		switch {
+		case u.gitlink:
+			gitlinks = append(gitlinks, u.path)
+		case isGeneratedFile(ctx, dir, sOpts, u.path):
+			generated = append(generated, u.path)
+		default:
+			manual = append(manual, u.path)
+		}
+	}
+	if len(manual) > 0 {
+		logf("  %s does not merge cleanly into %s: %s",
+			mainBranch, branch, strings.Join(manual, ", "))
+		if _, err := runGit(ctx, dir, sOpts, "merge", "--abort"); err != nil {
+			return "", nil, err
+		}
+		return "", manual, nil
+	}
+
+	for _, p := range gitlinks {
+		logf("  %s: keeping the feature-side submodule pin", p)
+		if _, err := runGit(ctx, dir, sOpts, "checkout", "HEAD", "--", p); err != nil {
+			return "", nil, err
+		}
+	}
+	for _, p := range generated {
+		logf("  %s: keeping the feature-side generated file", p)
+		if _, err := runGit(ctx, dir, sOpts, "checkout", "--ours", "--", p); err != nil {
+			return "", nil, err
+		}
+	}
+	if repo == e.cfg.GoRepo && (len(gitlinks) > 0 || len(generated) > 0) {
+		// The generators read the meta submodule working tree: check it out
+		// at the feature pin and regenerate, so the generated files match
+		// it (exactly what the manual workflow does).
+		logf("  regenerating the generated files from the feature-side %s pin",
+			e.cfg.MetaSubmodulePath)
+		if _, err := runGit(ctx, dir, sOpts, "submodule", "update", "--init", "--depth", "1",
+			e.cfg.MetaSubmodulePath); err != nil {
+			return "", nil, fmt.Errorf("checkout %s submodule: %w", e.cfg.MetaSubmodulePath, err)
+		}
+		if err := runGoGenerate(ctx, dir, sOpts); err != nil {
+			return "", nil, err
+		}
+	}
+	if _, err := runGit(ctx, dir, sOpts, "add", "-A"); err != nil {
+		return "", nil, err
+	}
+	if _, err := runGit(ctx, dir, sOpts, "commit", "--no-edit"); err != nil {
+		return "", nil, err
+	}
+	sha, err := gitHeadSHA(ctx, dir, sOpts)
+	return sha, nil, err
+}
+
+// unmergedPath is a path git could not merge after a conflicted merge.
+type unmergedPath struct {
+	path    string
+	gitlink bool // mode 160000: a submodule pin
+}
+
+// unmergedPaths lists the paths of an in-progress conflicted merge, with
+// whether the path is a submodule gitlink.
+func unmergedPaths(ctx context.Context, dir string, opts SyncOptions) ([]unmergedPath, error) {
+	out, err := runGit(ctx, dir, opts, "ls-files", "-u")
+	if err != nil {
+		return nil, err
+	}
+	var paths []unmergedPath
+	seen := map[string]bool{}
+	for _, line := range strings.Split(out, "\n") {
+		meta, path, ok := strings.Cut(line, "\t")
+		if !ok || path == "" || seen[path] {
+			continue // a path appears once per conflict stage
+		}
+		fields := strings.Fields(meta)
+		if len(fields) == 0 {
+			continue
+		}
+		seen[path] = true
+		paths = append(paths, unmergedPath{path: path, gitlink: fields[0] == "160000"})
+	}
+	return paths, nil
+}
+
+// isGeneratedFile reports whether a conflicted path is generated code: the
+// "Code generated … DO NOT EDIT" header of either merge side marks it (the
+// generator output is reproducible, so the conflict is trivial).
+func isGeneratedFile(ctx context.Context, dir string, opts SyncOptions, path string) bool {
+	for _, stage := range []string{"2", "3"} {
+		out, err := runGit(ctx, dir, opts, "show", ":"+stage+":"+path)
+		if err != nil {
+			continue // the side does not have the file (e.g. deleted here)
+		}
+		head := out
+		if len(head) > 4096 {
+			head = head[:4096] // the marker sits in the header
+		}
+		low := strings.ToLower(head)
+		if strings.Contains(low, "code generated") || strings.Contains(low, "do not edit") {
+			return true
+		}
+	}
+	return false
+}
+
+// gitHeadSHA returns the commit SHA HEAD points to.
+func gitHeadSHA(ctx context.Context, dir string, opts SyncOptions) (string, error) {
+	out, err := runGit(ctx, dir, opts, "rev-parse", "HEAD")
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(out), nil
 }
 
 // ensureMergePR opens the fork -> org PR of the feature branch (or returns
 // the URL of the open one) and reports it.
-func (e *Engine) ensureMergePR(ctx context.Context, login, branch, mergeSHA string) (string, error) {
-	prs, err := e.gh.OpenPRs(ctx, e.cfg.MainRepo)
+func (e *Engine) ensureMergePR(ctx context.Context, repo, login, branch, mergeSHA string) (string, error) {
+	prs, err := e.gh.OpenPRs(ctx, repo)
 	if err != nil {
-		return "", fmt.Errorf("look up PRs of %s: %w", branch, err)
+		return "", fmt.Errorf("look up PRs of %s/%s: %w", repo, branch, err)
 	}
 	for i := range prs {
 		pr := prs[i]
@@ -282,7 +534,7 @@ func (e *Engine) ensureMergePR(ctx context.Context, login, branch, mergeSHA stri
 		"Merges the current `%s` into `%s` so the branch is up to date.\n\n"+
 			"_Automated by openslides-housekeeping; the merge commit is pushed to `%s` once the CI passed._",
 		mainBranch, branch, branch)
-	pr, err := e.gh.CreatePR(ctx, e.cfg.MainRepo, branch, login+":"+branch, title, body)
+	pr, err := e.gh.CreatePR(ctx, repo, branch, login+":"+branch, title, body)
 	if err != nil {
 		return "", fmt.Errorf("create PR for %s: %w", branch, err)
 	}
@@ -302,8 +554,8 @@ func (e *Engine) featureWaitTimeout(opts FeatureUpdateOptions) time.Duration {
 
 // waitForFeatureChecks polls the CI of the merge commit until it succeeds,
 // fails or the timeout expires. The checks of a fork PR run in the context
-// of the base repo, so they are read from the main repo.
-func (e *Engine) waitForFeatureChecks(ctx context.Context, mergeSHA string, opts FeatureUpdateOptions, logf func(string, ...any)) (*ghserv.CheckSummary, error) {
+// of the base repo, so they are read from the repo of the branch.
+func (e *Engine) waitForFeatureChecks(ctx context.Context, repo, mergeSHA string, opts FeatureUpdateOptions, logf func(string, ...any)) (*ghserv.CheckSummary, error) {
 	poll := opts.PollEvery
 	if poll <= 0 {
 		poll = checkPollEvery
@@ -313,7 +565,7 @@ func (e *Engine) waitForFeatureChecks(ctx context.Context, mergeSHA string, opts
 
 	last := ""
 	for {
-		summary, err := e.gh.CheckSummaryFor(ctx, e.cfg.MainRepo, mergeSHA)
+		summary, err := e.gh.CheckSummaryFor(ctx, repo, mergeSHA)
 		if err != nil {
 			return nil, fmt.Errorf("check CI of %s: %w", ShortSHA(mergeSHA), err)
 		}
@@ -335,50 +587,4 @@ func (e *Engine) waitForFeatureChecks(ctx context.Context, mergeSHA string, opts
 		case <-time.After(poll):
 		}
 	}
-}
-
-// pushFeatureBranch fast-forwards the org feature branch to the merge
-// commit. The merge commit is fetched from the fork (a depth-1 clone of the
-// fork branch is enough: the org repo already has all parents) and pushed
-// without --force, so a non-fast-forward is rejected server side.
-func (e *Engine) pushFeatureBranch(ctx context.Context, login, branch, mergeSHA string, opts FeatureUpdateOptions) error {
-	if _, err := exec.LookPath("git"); err != nil {
-		return fmt.Errorf("git is required for pushing: %w", err)
-	}
-	logf := opts.Progress
-	if logf == nil {
-		logf = func(string, ...any) {}
-	}
-
-	tmp, err := os.MkdirTemp("", "openslides-housekeeping-")
-	if err != nil {
-		return err
-	}
-	defer func() { _ = os.RemoveAll(tmp) }()
-
-	// The git helpers take the sync options; the fields carry over 1:1.
-	sOpts := SyncOptions{DryRun: opts.DryRun, Verbose: opts.Verbose, Progress: opts.Progress}
-
-	cloneDir := filepath.Join(tmp, e.cfg.MainRepo)
-	forkURL := e.cfg.RepoURL(login, e.cfg.MainRepo)
-	logf("  fetching fork branch %s", branch)
-	if _, err := runGit(ctx, tmp, sOpts, "clone", "--depth", "1", "--single-branch",
-		"--branch", branch, forkURL, cloneDir); err != nil {
-		return err
-	}
-	got, err := runGit(ctx, cloneDir, sOpts, "rev-parse", "HEAD")
-	if err != nil {
-		return err
-	}
-	if sha := strings.TrimSpace(got); sha != mergeSHA {
-		return fmt.Errorf("fork branch %s moved to %s while merging; run the update again",
-			branch, ShortSHA(sha))
-	}
-
-	logf("  pushing %s to %s/%s (fast-forward)", ShortSHA(mergeSHA), e.cfg.Org, branch)
-	if _, err := runGit(ctx, cloneDir, sOpts, "push", e.cfg.CloneURL(e.cfg.MainRepo),
-		"HEAD:refs/heads/"+branch); err != nil {
-		return fmt.Errorf("push %s to %s/%s: %w", ShortSHA(mergeSHA), e.cfg.Org, branch, err)
-	}
-	return nil
 }
