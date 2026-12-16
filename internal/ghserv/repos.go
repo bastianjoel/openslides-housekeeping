@@ -259,7 +259,7 @@ func (s *Service) FileAt(ctx context.Context, repo, ref, path string) ([]byte, e
 	if err != nil {
 		return nil, handleResponse(resp, err, fmt.Sprintf("download %s from %s@%s", path, repo, short(ref)))
 	}
-	defer rc.Close()
+	defer func() { _ = rc.Close() }()
 	data, err := io.ReadAll(rc)
 	if err != nil {
 		return nil, fmt.Errorf("read %s from %s@%s: %w", path, repo, short(ref), err)

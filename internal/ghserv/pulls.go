@@ -253,12 +253,15 @@ func (s *Service) MergePR(ctx context.Context, pr PRInfo, opts MergeOptions) (st
 
 // CreatePR opens a new pull request.
 func (s *Service) CreatePR(ctx context.Context, repo, base, head, title, body string) (*PRInfo, error) {
-	pr, resp, err := s.client.PullRequests.Create(ctx, s.cfg.Org, repo, github.CreatePullRequest{
-		Title: github.String(title),
+	// Take the pointers directly: wrapping through github.String trips the
+	// inline analyzer without adding anything.
+	req := github.CreatePullRequest{
+		Title: &title,
 		Head:  head,
 		Base:  base,
-		Body:  github.String(body),
-	})
+		Body:  &body,
+	}
+	pr, resp, err := s.client.PullRequests.Create(ctx, s.cfg.Org, repo, req)
 	if err != nil {
 		return nil, handleResponse(resp, err, fmt.Sprintf("create PR in %s/%s", s.cfg.Org, repo))
 	}

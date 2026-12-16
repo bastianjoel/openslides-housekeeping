@@ -268,7 +268,7 @@ func (e *Engine) executeItem(ctx context.Context, item SyncItem, opts SyncOption
 	if err != nil {
 		return SyncResult{}, err
 	}
-	defer os.RemoveAll(tmp)
+	defer func() { _ = os.RemoveAll(tmp) }()
 
 	cloneDir := filepath.Join(tmp, item.Repo)
 	url := e.cfg.CloneURL(item.Repo)

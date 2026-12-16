@@ -234,9 +234,7 @@ func (c mergeCmd) Run(ac appCtx, cli *CLI) error {
 		if err != nil {
 			return err
 		}
-		for _, e := range entries {
-			targets = append(targets, e)
-		}
+		targets = append(targets, entries...)
 	}
 	for _, ref := range c.PRs {
 		repo, number, err := housekeeping.ParsePRRef(ref)
@@ -404,7 +402,9 @@ func (c askpassCmd) Run() error {
 			return err
 		}
 	}
-	fmt.Fprintln(os.Stdout, answer)
+	if _, err := fmt.Fprintln(os.Stdout, answer); err != nil {
+		return err
+	}
 	return nil
 }
 

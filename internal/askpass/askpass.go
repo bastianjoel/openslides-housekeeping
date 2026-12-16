@@ -100,7 +100,7 @@ func Serve(handler Handler) (stop func(), err error) {
 				return // listener closed
 			}
 			go func() {
-				defer conn.Close()
+				defer func() { _ = conn.Close() }()
 				_ = conn.SetDeadline(time.Now().Add(10 * time.Minute))
 				reader := bufio.NewReader(conn)
 				line, err := reader.ReadString('\n')
@@ -139,7 +139,7 @@ func Helper(prompt string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 	_ = conn.SetDeadline(time.Now().Add(10 * time.Minute))
 	if _, err := fmt.Fprintln(conn, prompt); err != nil {
 		return "", err
@@ -158,7 +158,7 @@ func FromTerminal(prompt string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("no ssh passphrase backend available (no TUI, no terminal): %w", err)
 	}
-	defer tty.Close()
+	defer func() { _ = tty.Close() }()
 
 	stty := func(arg string) {
 		cmd := exec.Command("stty", arg)
@@ -168,12 +168,14 @@ func FromTerminal(prompt string) (string, error) {
 	stty("-echo")
 	defer stty("echo")
 
-	fmt.Fprintf(tty, "%s: ", prompt)
+	if _, err := fmt.Fprintf(tty, "%s: ", prompt); err != nil {
+		return "", err
+	}
 	line, err := bufio.NewReader(tty).ReadString('\n')
 	if err != nil && line == "" {
 		return "", err
 	}
 	answer := strings.TrimRight(line, "\r\n")
-	fmt.Fprintln(tty)
+	_, _ = fmt.Fprintln(tty)
 	return answer, nil
 }
