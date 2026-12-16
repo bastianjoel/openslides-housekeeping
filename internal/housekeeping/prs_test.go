@@ -2,6 +2,7 @@ package housekeeping
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -69,6 +70,10 @@ func TestCollectPRsSnapshotRoundTrip(t *testing.T) {
 			]`)
 		case strings.Contains(r.URL.Path, "/check-runs"):
 			writeJSON(w, `{"check_runs": [{"name": "test", "status": "completed", "conclusion": "success"}]}`)
+		case strings.Contains(r.URL.Path, "/protection"):
+			// 404: protection unreadable, checks stay conservatively required.
+			w.WriteHeader(http.StatusNotFound)
+			writeJSON(w, `{"message":"not found"}`)
 		case strings.Contains(r.URL.Path, "/commits/"):
 			writeJSON(w, `{"sha": "0123456789abcdef0123456789abcdef01234567",
 						  "commit": {"committer": {"name": "bot", "email": "b@x", "date": "2026-12-01T10:30:00Z"}}}`)
@@ -140,6 +145,10 @@ func TestOpenUpdatePRsByBranch(t *testing.T) {
 			]`)
 		case strings.Contains(r.URL.Path, "/check-runs"):
 			writeJSON(w, `{"check_runs": [{"name": "test", "status": "completed", "conclusion": "success"}]}`)
+		case strings.Contains(r.URL.Path, "/protection"):
+			// 404: protection unreadable, checks stay conservatively required.
+			w.WriteHeader(http.StatusNotFound)
+			writeJSON(w, `{"message":"not found"}`)
 		default:
 			t.Errorf("unexpected path %s", r.URL.Path)
 			w.WriteHeader(http.StatusNotFound)
@@ -163,5 +172,74 @@ func TestOpenUpdatePRsByBranch(t *testing.T) {
 	metaPRs := index["stable/4.3.x"]
 	if len(metaPRs) != 1 || metaPRs[0].Kind != PinMeta || metaPRs[0].Number != 7 {
 		t.Errorf("unexpected meta index entry: %+v", metaPRs)
+	}
+}
+
+func TestCleanupMergedBranch(t *testing.T) {
+	cases := []struct {
+		name      string
+		info      ghserv.PRInfo
+		wantDel   []string
+		wantNotes []string
+	}{
+		{
+			name: "own fork dep branch is deleted",
+			info: ghserv.PRInfo{
+				Repo: "openslides-client", HeadRef: "dep/update-go-main", HeadOwner: "testuser",
+			},
+			wantDel:   []string{"/repos/testuser/openslides-client/git/refs/heads/dep/update-go-main"},
+			wantNotes: []string{"deleted branch dep/update-go-main"},
+		},
+		{
+			name: "foreign fork branch stays",
+			info: ghserv.PRInfo{
+				Repo: "openslides-client", HeadRef: "dep/update-go-main", HeadOwner: "openslides-automation",
+			},
+		},
+		{
+			name: "non-dep branch stays",
+			info: ghserv.PRInfo{
+				Repo: "openslides-client", HeadRef: "feature/vote", HeadOwner: "testuser",
+			},
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			var deletes []string
+			eng := newTestEngine(t, func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.URL.Path == "/user":
+					writeJSON(w, `{"login": "testuser"}`)
+				case r.Method == http.MethodDelete && strings.Contains(r.URL.Path, "/git/refs/heads/"):
+					deletes = append(deletes, r.URL.Path)
+					w.WriteHeader(http.StatusNoContent)
+				default:
+					t.Errorf("unexpected path %s %s", r.Method, r.URL.Path)
+					w.WriteHeader(http.StatusNotFound)
+				}
+			})
+
+			var notes []string
+			eng.CleanupMergedBranch(context.Background(), c.info, func(format string, args ...any) {
+				notes = append(notes, fmt.Sprintf(format, args...))
+			})
+
+			if len(deletes) != len(c.wantDel) {
+				t.Fatalf("deletes = %v, want %v", deletes, c.wantDel)
+			}
+			for i, want := range c.wantDel {
+				if deletes[i] != want {
+					t.Errorf("delete %d = %q, want %q", i, deletes[i], want)
+				}
+			}
+			if len(notes) != len(c.wantNotes) {
+				t.Fatalf("notes = %v, want %v", notes, c.wantNotes)
+			}
+			for i, want := range c.wantNotes {
+				if !strings.Contains(notes[i], want) {
+					t.Errorf("note %d = %q, want it to contain %q", i, notes[i], want)
+				}
+			}
+		})
 	}
 }

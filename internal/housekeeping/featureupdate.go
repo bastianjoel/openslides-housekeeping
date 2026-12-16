@@ -295,7 +295,7 @@ func (e *Engine) UpdateFeatureBranch(ctx context.Context, repo, branch string, o
 	res.PRURL = prURL
 
 	// 4. Wait for the pipelines of the merge commit.
-	summary, err := e.waitForFeatureChecks(ctx, repo, mergeSHA, opts, logf)
+	summary, err := e.waitForFeatureChecks(ctx, repo, branch, mergeSHA, opts, logf)
 	if err != nil {
 		res.Stage = "checks"
 		return res, err
@@ -554,8 +554,10 @@ func (e *Engine) featureWaitTimeout(opts FeatureUpdateOptions) time.Duration {
 
 // waitForFeatureChecks polls the CI of the merge commit until it succeeds,
 // fails or the timeout expires. The checks of a fork PR run in the context
-// of the base repo, so they are read from the repo of the branch.
-func (e *Engine) waitForFeatureChecks(ctx context.Context, repo, mergeSHA string, opts FeatureUpdateOptions, logf func(string, ...any)) (*ghserv.CheckSummary, error) {
+// of the base repo, so they are read from the repo of the branch; the
+// feature branch is the PR base, so its protection decides which checks
+// are required.
+func (e *Engine) waitForFeatureChecks(ctx context.Context, repo, branch, mergeSHA string, opts FeatureUpdateOptions, logf func(string, ...any)) (*ghserv.CheckSummary, error) {
 	poll := opts.PollEvery
 	if poll <= 0 {
 		poll = checkPollEvery
@@ -565,7 +567,7 @@ func (e *Engine) waitForFeatureChecks(ctx context.Context, repo, mergeSHA string
 
 	last := ""
 	for {
-		summary, err := e.gh.CheckSummaryFor(ctx, repo, mergeSHA)
+		summary, err := e.gh.CheckSummaryFor(ctx, repo, mergeSHA, branch)
 		if err != nil {
 			return nil, fmt.Errorf("check CI of %s: %w", ShortSHA(mergeSHA), err)
 		}

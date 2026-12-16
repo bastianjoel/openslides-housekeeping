@@ -2,6 +2,7 @@ package housekeeping
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"os"
 	"os/exec"
@@ -440,6 +441,11 @@ type flowHandlerOpts struct {
 	checkBody    string
 	existingPR   bool
 	writeTracker *[]string
+	assignBody   *string // captures the body of the PR assignment PATCH
+	// protectionBody is the branch protection answer of the feature
+	// branch; empty serves a 404 (unreadable protection, every check
+	// conservatively required).
+	protectionBody string
 }
 
 func flowHandler(t *testing.T, o flowHandlerOpts) http.HandlerFunc {
@@ -484,12 +490,29 @@ func flowHandler(t *testing.T, o flowHandlerOpts) http.HandlerFunc {
 						  "base": {"ref": "feature/vote"},
 						  "user": {"login": "testuser"},
 						  "html_url": "https://github.com/OpenSlides/`+o.repo+`/pull/8"}`)
+		case r.URL.Path == "/repos/OpenSlides/"+o.repo+"/issues/8" && r.Method == http.MethodPatch:
+			// The assignment of the freshly created PR.
+			if o.assignBody != nil {
+				body, _ := io.ReadAll(r.Body)
+				*o.assignBody = string(body)
+			}
+			if o.writeTracker != nil {
+				*o.writeTracker = append(*o.writeTracker, r.Method+" "+r.URL.Path)
+			}
+			writeJSON(w, `{"number": 8}`)
 		case strings.Contains(r.URL.Path, "/check-runs"):
 			body := o.checkBody
 			if body == "" {
 				body = `{"check_runs": [{"name": "test", "status": "completed", "conclusion": "success"}]}`
 			}
 			writeJSON(w, body)
+		case strings.Contains(r.URL.Path, "/protection"):
+			if o.protectionBody == "" {
+				w.WriteHeader(http.StatusNotFound)
+				writeJSON(w, `{"message":"not found"}`)
+				return
+			}
+			writeJSON(w, o.protectionBody)
 		default:
 			t.Errorf("unexpected path %s %s", r.Method, r.URL.Path)
 			w.WriteHeader(http.StatusNotFound)
@@ -502,9 +525,10 @@ func TestUpdateFeatureBranchLocalMerge(t *testing.T) {
 	mainHead, featureHead := f.seedSimpleRepo()
 
 	var writes []string
+	var assignBody string
 	eng := newTestEngine(t, flowHandler(t, flowHandlerOpts{
 		repo: "OpenSlides", mainSHA: mainHead, branchSHA: featureHead,
-		behind: 3, writeTracker: &writes,
+		behind: 3, writeTracker: &writes, assignBody: &assignBody,
 	}))
 
 	res, err := eng.UpdateFeatureBranch(context.Background(), "OpenSlides", "feature/vote",
@@ -540,8 +564,76 @@ func TestUpdateFeatureBranchLocalMerge(t *testing.T) {
 	if res.PRURL != "https://github.com/OpenSlides/OpenSlides/pull/8" {
 		t.Errorf("PRURL = %q", res.PRURL)
 	}
-	if len(writes) != 1 || writes[0] != "POST /repos/OpenSlides/OpenSlides/pulls" {
-		t.Errorf("writes = %v, want just the PR creation", writes)
+	// The PR is opened and assigned to the current user — nothing else
+	// is written to the API.
+	if len(writes) != 2 || writes[0] != "POST /repos/OpenSlides/OpenSlides/pulls" ||
+		writes[1] != "PATCH /repos/OpenSlides/OpenSlides/issues/8" {
+		t.Errorf("writes = %v, want the PR creation and its assignment", writes)
+	}
+	if !strings.Contains(assignBody, `"assignees":["testuser"]`) {
+		t.Errorf("assign body = %q, want it to assign testuser", assignBody)
+	}
+}
+
+func TestUpdateFeatureBranchRequiredCheckFailureBlocks(t *testing.T) {
+	// The branch protection requires "ci / test"; it fails, so the update
+	// stops before the push even though the merge itself succeeded.
+	f := newGitFixture(t, "OpenSlides")
+	mainHead, featureHead := f.seedSimpleRepo()
+
+	var writes []string
+	eng := newTestEngine(t, flowHandler(t, flowHandlerOpts{
+		repo: "OpenSlides", mainSHA: mainHead, branchSHA: featureHead,
+		behind: 3, writeTracker: &writes,
+		checkBody: `{"check_runs": [
+		  {"name": "ci / test", "status": "completed", "conclusion": "failure"},
+		  {"name": "lint / extra", "status": "completed", "conclusion": "success"}
+		]}`,
+		protectionBody: `{"required_status_checks": {"contexts": ["ci / test"]}}`,
+	}))
+
+	res, err := eng.UpdateFeatureBranch(context.Background(), "OpenSlides", "feature/vote",
+		FeatureUpdateOptions{PollEvery: time.Millisecond})
+	if err != nil {
+		t.Fatalf("UpdateFeatureBranch: %v", err)
+	}
+	if res.OK {
+		t.Fatalf("res = %+v, want the failed required check to block", res)
+	}
+	if res.Stage != "checks" {
+		t.Errorf("stage = %q, want %q", res.Stage, "checks")
+	}
+	if sha, ok := f.bareRef(f.org, "refs/heads/feature/vote"); !ok || sha != featureHead {
+		t.Errorf("org feature/vote = %q (%v), want it untouched at %q", sha, ok, featureHead)
+	}
+}
+
+func TestUpdateFeatureBranchOptionalCheckFailureStillPushes(t *testing.T) {
+	// The required check passes; only a non-required one fails. That must
+	// not block: the org branch advances to the merge commit.
+	f := newGitFixture(t, "OpenSlides")
+	mainHead, featureHead := f.seedSimpleRepo()
+
+	eng := newTestEngine(t, flowHandler(t, flowHandlerOpts{
+		repo: "OpenSlides", mainSHA: mainHead, branchSHA: featureHead,
+		behind: 3,
+		checkBody: `{"check_runs": [
+		  {"name": "ci / test", "status": "completed", "conclusion": "success"},
+		  {"name": "lint / extra", "status": "completed", "conclusion": "failure"}
+		]}`,
+		protectionBody: `{"required_status_checks": {"contexts": ["ci / test"]}}`,
+	}))
+
+	res, err := eng.UpdateFeatureBranch(context.Background(), "OpenSlides", "feature/vote",
+		FeatureUpdateOptions{PollEvery: time.Millisecond})
+	if err != nil {
+		t.Fatalf("UpdateFeatureBranch: %v", err)
+	}
+	if !res.OK {
+		t.Fatalf("res = %+v, want an optional failure to not block", res)
+	}
+	if sha, ok := f.bareRef(f.org, "refs/heads/feature/vote"); !ok || sha != res.MergeSHA {
+		t.Errorf("org feature/vote = %q (%v), want %q", sha, ok, res.MergeSHA)
 	}
 }
 

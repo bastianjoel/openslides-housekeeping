@@ -378,6 +378,9 @@ func (t *prsTab) requestMerge() {
 			note = err.Error()
 		}
 		t.ui.Send(logActionMsg{label: label, done: true, ok: err == nil, note: note})
+		if err == nil {
+			eng.CleanupMergedBranch(context.Background(), info, progressLogf(t.ui))
+		}
 		return mergeDoneMsg{repo: info.Repo, number: info.Number, sha: sha, err: err}
 	}
 	t.busy = "merging"
@@ -480,6 +483,7 @@ func (t *prsTab) requestBulkMerge() {
 			merged = append(merged, e)
 			notes = append(notes, fmt.Sprintf("%s/%s#%d (%s)", org, e.Info.Repo, e.Info.Number, housekeeping.ShortSHA(sha)))
 			t.ui.Send(logActionMsg{label: label, done: true, ok: true})
+			eng.CleanupMergedBranch(context.Background(), e.Info, progressLogf(t.ui))
 		}
 		note := strings.Join(notes, ", ")
 		if failed > 0 {

@@ -71,17 +71,28 @@ func applyBackground(isDark bool) {
 	styleCursor = lipgloss.NewStyle().Bold(true).Foreground(colorAccent)
 }
 
-// checksLabel returns a short, colored label for a check summary.
+// checksLabel returns a short, colored label for a check summary. A green
+// summary with failures hints at them: they are optional, they do not
+// block the merge.
 func checksLabel(summary *ghserv.CheckSummary) string {
 	if summary == nil {
 		return styleDim.Render("– unknown")
 	}
 	switch summary.State {
 	case ghserv.CheckSuccess:
+		if n := summary.Failed + summary.Pending; n > 0 {
+			return styleOK.Render(fmt.Sprintf("✔ pass (%d +%d)", summary.Passed, n))
+		}
 		return styleOK.Render(fmt.Sprintf("✔ pass (%d)", summary.Passed))
 	case ghserv.CheckFailure:
+		if summary.Required {
+			return styleErr.Render(fmt.Sprintf("✘ %d required failed (%d/%d)", summary.RequiredFailed, summary.Failed, summary.Total))
+		}
 		return styleErr.Render(fmt.Sprintf("✘ fail (%d/%d)", summary.Failed, summary.Total))
 	case ghserv.CheckPending:
+		if summary.Required {
+			return styleWarn.Render(fmt.Sprintf("◐ running (%d required)", summary.RequiredPending))
+		}
 		return styleWarn.Render(fmt.Sprintf("◐ running (%d)", summary.Pending))
 	default:
 		return styleDim.Render("– none")
@@ -89,13 +100,17 @@ func checksLabel(summary *ghserv.CheckSummary) string {
 }
 
 // pipelineLabel is the compact check label for tight rows, like the pin
-// lines of the pins tab: the state icon plus the interesting count.
+// lines of the pins tab: the state icon plus the interesting count. A
+// green row with "+N" still has optional checks failing or running.
 func pipelineLabel(summary *ghserv.CheckSummary) string {
 	if summary == nil {
 		return styleDim.Render("–")
 	}
 	switch summary.State {
 	case ghserv.CheckSuccess:
+		if n := summary.Failed + summary.Pending; n > 0 {
+			return styleOK.Render(fmt.Sprintf("✔ %d +%d", summary.Passed, n))
+		}
 		return styleOK.Render(fmt.Sprintf("✔ %d", summary.Passed))
 	case ghserv.CheckFailure:
 		return styleErr.Render(fmt.Sprintf("✘ %d/%d", summary.Failed, summary.Total))
@@ -107,14 +122,15 @@ func pipelineLabel(summary *ghserv.CheckSummary) string {
 }
 
 // checkDetailLines renders the per check breakdown of a PR head, ordered so
-// that still running and failed checks appear first.
+// that still running and failed checks appear first. When the required
+// checks are known every line carries a required/optional tag.
 func checkDetailLines(summary *ghserv.CheckSummary, width int) []string {
 	if summary == nil {
 		return []string{styleDim.Render("      (no check data)")}
 	}
 	details := append([]ghserv.CheckDetail(nil), summary.Details...)
 	sort.SliceStable(details, func(i, j int) bool {
-		return checkRank(details[i]) < checkRank(details[j])
+		return checkRank(details[i], summary.Required) < checkRank(details[j], summary.Required)
 	})
 
 	nameWidth := width - 22
@@ -138,6 +154,13 @@ func checkDetailLines(summary *ghserv.CheckSummary, width int) []string {
 			}
 			label = d.Conclusion
 		}
+		if summary.Required {
+			tag := "optional"
+			if d.Required {
+				tag = "required"
+			}
+			label += " (" + tag + ")"
+		}
 		name := d.Name
 		if name == "" {
 			name = "(unnamed)"
@@ -152,16 +175,23 @@ func checkDetailLines(summary *ghserv.CheckSummary, width int) []string {
 }
 
 // checkRank orders check details: running first, then failed, then passed.
-func checkRank(d ghserv.CheckDetail) int {
+// When the required set is known, non-required checks sink behind all
+// required ones so their outcome cannot distract from what blocks.
+func checkRank(d ghserv.CheckDetail, known bool) int {
 	if d.Status != "completed" {
 		return 0
 	}
+	var r int
 	switch d.Conclusion {
 	case "success", "skipped", "neutral":
-		return 2
+		r = 2
 	default:
-		return 1
+		r = 1
 	}
+	if known && !d.Required {
+		r += 10
+	}
+	return r
 }
 
 // cell pads or truncates a plain string to exactly w display columns.

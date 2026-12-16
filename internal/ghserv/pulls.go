@@ -2,10 +2,12 @@ package ghserv
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/google/go-github/v93/github"
 )
@@ -113,11 +115,11 @@ func (s *Service) PRByNumber(ctx context.Context, repo string, number int) (*PRI
 type CheckState string
 
 const (
-	// CheckPending means checks are running or missing.
+	// CheckPending means required checks are running or missing.
 	CheckPending CheckState = "pending"
-	// CheckSuccess means all checks passed.
+	// CheckSuccess means no required check failed or is missing.
 	CheckSuccess CheckState = "success"
-	// CheckFailure means at least one check failed.
+	// CheckFailure means at least one required check failed.
 	CheckFailure CheckState = "failure"
 	// CheckNone means there are no checks at all.
 	CheckNone CheckState = "none"
@@ -130,25 +132,37 @@ type CheckSummary struct {
 	Passed  int
 	Failed  int
 	Pending int
-	Details []CheckDetail
+	// Required is true when the required status checks of the branch were
+	// known (its branch protection was readable). Failed and Pending then
+	// count every check, but the State only reflects the required ones:
+	// failing or running non-required checks do not block merging.
+	Required        bool
+	RequiredFailed  int
+	RequiredPending int
+	Details         []CheckDetail
 }
 
 // CheckDetail is a single check run / status.
 type CheckDetail struct {
 	Name       string
-	Status     string // queued, in_progress, completed
+	Status     string // queued, in_progress, completed, not reported
 	Conclusion string // success, failure, ...
+	// Required marks a check the branch protection lists as required
+	// (only meaningful when the summary's Required is true).
+	Required bool
 }
 
-// CheckSummaryFor aggregates the CI state of a commit SHA. When check runs
-// exist they fully determine the state: the legacy combined status endpoint
-// answers "pending" with zero contexts for commits that never had legacy
-// statuses, which GitHub's own UI does not count as pending either.
-func (s *Service) CheckSummaryFor(ctx context.Context, repo, sha string) (*CheckSummary, error) {
-	summary := &CheckSummary{State: CheckNone}
-
+// CheckSummaryFor aggregates the CI state of a commit SHA. The branch (the
+// PR base or the update target) decides which checks are required: only
+// failing, running or missing required checks block, failing or running
+// non-required checks do not. When check runs exist they fully determine
+// the state: the legacy combined status endpoint answers "pending" with
+// zero contexts for commits that never had legacy statuses, which GitHub's
+// own UI does not count as pending either.
+func (s *Service) CheckSummaryFor(ctx context.Context, repo, sha, branch string) (*CheckSummary, error) {
 	// Modern check runs (GitHub Actions).
-	checkRuns := 0
+	var checks []rawCheck
+
 	opts := &github.ListCheckRunsOptions{PerPage: 100}
 	for {
 		list, resp, err := s.client.Checks.ListCheckRunsForRef(ctx, s.cfg.Org, repo, sha, opts)
@@ -156,21 +170,11 @@ func (s *Service) CheckSummaryFor(ctx context.Context, repo, sha string) (*Check
 			return nil, handleResponse(resp, err, fmt.Sprintf("check runs of %s/%s@%s", s.cfg.Org, repo, short(sha)))
 		}
 		for _, run := range list.GetCheckRuns() {
-			detail := CheckDetail{
-				Name:       run.GetName(),
-				Status:     run.GetStatus(),
-				Conclusion: run.GetConclusion(),
-			}
-			summary.Details = append(summary.Details, detail)
-			summary.Total++
-			checkRuns++
-			if detail.Status != "completed" {
-				summary.Pending++
-			} else if detail.Conclusion == "success" || detail.Conclusion == "skipped" || detail.Conclusion == "neutral" {
-				summary.Passed++
-			} else {
-				summary.Failed++
-			}
+			checks = append(checks, rawCheck{
+				name:       run.GetName(),
+				status:     run.GetStatus(),
+				conclusion: run.GetConclusion(),
+			})
 		}
 		if resp.NextPage == 0 {
 			break
@@ -180,7 +184,7 @@ func (s *Service) CheckSummaryFor(ctx context.Context, repo, sha string) (*Check
 
 	// Legacy combined status (commit statuses API), only meaningful when
 	// the commit does not use check runs at all.
-	if checkRuns == 0 {
+	if len(checks) == 0 {
 		status, resp, err := s.client.Repositories.GetCombinedStatus(ctx, s.cfg.Org, repo, sha, nil)
 		if err != nil {
 			var errResp *github.ErrorResponse
@@ -190,34 +194,198 @@ func (s *Service) CheckSummaryFor(ctx context.Context, repo, sha string) (*Check
 			}
 			// 404: no statuses reported, that's fine.
 		} else if status != nil && status.GetTotalCount() > 0 {
-			state := status.GetState()
-			summary.Details = append(summary.Details, CheckDetail{
-				Name:       "combined",
-				Status:     "completed",
-				Conclusion: state,
-			})
-			summary.Total++
-			switch state {
-			case "success":
-				summary.Passed++
-			case "pending":
-				summary.Pending++
-			default:
-				summary.Failed++
+			for _, st := range status.GetStatuses() {
+				checks = append(checks, rawCheck{
+					name:       st.GetContext(),
+					status:     "completed",
+					conclusion: st.GetState(),
+				})
+			}
+			if len(checks) == 0 {
+				// Total without per-context statuses: one aggregate entry.
+				checks = append(checks, rawCheck{
+					name:       "combined",
+					status:     "completed",
+					conclusion: status.GetState(),
+				})
 			}
 		}
 	}
 
-	if summary.Total == 0 {
+	// The required contexts of the branch classify the checks. An
+	// unreadable protection degrades to "every check is required".
+	required, known := s.requiredStatusChecks(ctx, repo, branch)
+
+	summary := &CheckSummary{Required: known}
+	for _, c := range checks {
+		req := known && contextIn(required, c.name)
+		summary.Details = append(summary.Details, CheckDetail{
+			Name:       c.name,
+			Status:     c.status,
+			Conclusion: c.conclusion,
+			Required:   req,
+		})
+		summary.Total++
+		switch {
+		case c.status != "completed":
+			summary.Pending++
+			if req {
+				summary.RequiredPending++
+			}
+		case c.conclusion == "success" || c.conclusion == "skipped" || c.conclusion == "neutral":
+			summary.Passed++
+		default:
+			summary.Failed++
+			if req {
+				summary.RequiredFailed++
+			}
+		}
+	}
+
+	if known {
+		// A required check that has not reported at all is still expected
+		// to run; GitHub counts it as missing and blocks the merge too.
+		for _, name := range required {
+			if !contextReported(checks, name) {
+				summary.Details = append(summary.Details, CheckDetail{
+					Name:     name,
+					Status:   "not reported",
+					Required: true,
+				})
+				summary.Total++
+				summary.Pending++
+				summary.RequiredPending++
+			}
+		}
+	}
+
+	switch {
+	case summary.Total == 0:
 		summary.State = CheckNone
-	} else if summary.Failed > 0 {
+	case summary.RequiredFailed > 0:
 		summary.State = CheckFailure
-	} else if summary.Pending > 0 {
+	case summary.RequiredPending > 0:
 		summary.State = CheckPending
-	} else {
+	case !summary.Required && summary.Failed > 0:
+		summary.State = CheckFailure
+	case !summary.Required && summary.Pending > 0:
+		summary.State = CheckPending
+	default:
 		summary.State = CheckSuccess
 	}
 	return summary, nil
+}
+
+// requiredStatusChecks returns the required status check contexts of a
+// branch and whether the answer is authoritative. GitHub only shows the
+// branch protection to repository admins, so an unreadable protection
+// (404 for unprotected or hidden branches, 403) reports known=false and
+// callers conservatively treat every check as blocking. Results are cached
+// like the branch lists; transient errors degrade the same way but stay
+// uncached.
+func (s *Service) requiredStatusChecks(ctx context.Context, repo, branch string) ([]string, bool) {
+	if branch == "" {
+		return nil, false
+	}
+	key := "protection:" + s.cfg.Org + "/" + repo + "@" + branch
+
+	s.mu.Lock()
+	c, ok := s.protectionCache[key]
+	s.mu.Unlock()
+	if ok && time.Since(c.at) < refTTL {
+		return c.info.Contexts, c.info.Known
+	}
+	if data, ok := s.cache.Get(key, refTTL); ok {
+		var info protectionInfo
+		if err := json.Unmarshal(data, &info); err == nil {
+			s.cacheProtection(key, info)
+			return info.Contexts, info.Known
+		}
+	}
+
+	prot, resp, err := s.client.Repositories.GetBranchProtection(ctx, s.cfg.Org, repo, branch)
+	if err != nil {
+		var errResp *github.ErrorResponse
+		if errors.As(err, &errResp) && errResp.Response != nil &&
+			(errResp.Response.StatusCode == http.StatusNotFound || errResp.Response.StatusCode == http.StatusForbidden) {
+			// Unprotected branch or no admin access: cache the negative
+			// answer so the PR sweeps do not hammer the endpoint.
+			s.cacheProtection(key, protectionInfo{})
+		}
+		return nil, false
+	}
+	_ = resp
+
+	info := protectionInfo{Known: true}
+	if rsc := prot.GetRequiredStatusChecks(); rsc != nil {
+		// The checks field supersedes the deprecated contexts one; only
+		// one of them is populated.
+		if list := rsc.GetChecks(); len(list) > 0 {
+			for _, ch := range list {
+				if ctxName := ch.GetContext(); ctxName != "" {
+					info.Contexts = append(info.Contexts, ctxName)
+				}
+			}
+		} else {
+			info.Contexts = append(info.Contexts, rsc.GetContexts()...)
+		}
+	}
+	s.cacheProtection(key, info)
+	return info.Contexts, true
+}
+
+// cacheProtection stores one protection answer in both cache layers.
+func (s *Service) cacheProtection(key string, info protectionInfo) {
+	s.mu.Lock()
+	s.protectionCache[key] = cachedProtection{info: info, at: time.Now()}
+	s.mu.Unlock()
+	if data, err := json.Marshal(info); err == nil {
+		s.cache.Put(key, data)
+	}
+}
+
+// protectionInfo is a cached branch protection answer: whether it was
+// readable and which status check contexts it requires.
+type protectionInfo struct {
+	Known    bool     `json:"known"`
+	Contexts []string `json:"contexts"`
+}
+
+// cachedProtection is the in-process mirror of a disk protection entry
+// with its fill time.
+type cachedProtection struct {
+	info protectionInfo
+	at   time.Time
+}
+
+// contextIn reports whether name is one of the required contexts. GitHub
+// Actions reports check runs as "<workflow> / <job>" — the naming the
+// branch protection uses for its contexts.
+func contextIn(contexts []string, name string) bool {
+	for _, c := range contexts {
+		if c == name {
+			return true
+		}
+	}
+	return false
+}
+
+// rawCheck is a normalized check run or commit status while a summary is
+// being aggregated.
+type rawCheck struct {
+	name       string
+	status     string
+	conclusion string
+}
+
+// contextReported reports whether any check carries the given context.
+func contextReported(checks []rawCheck, name string) bool {
+	for _, c := range checks {
+		if c.name == name {
+			return true
+		}
+	}
+	return false
 }
 
 // MergeOptions controls a PR merge.
@@ -251,7 +419,11 @@ func (s *Service) MergePR(ctx context.Context, pr PRInfo, opts MergeOptions) (st
 	return result.GetSHA(), nil
 }
 
-// CreatePR opens a new pull request.
+// CreatePR opens a new pull request and assigns it to the authenticated
+// user: the tool acts on their behalf, so the PR belongs in their assigned
+// list. The create endpoint takes no assignees, so the assignment is a
+// second request; it is best effort — a failed assignment does not fail
+// the PR.
 func (s *Service) CreatePR(ctx context.Context, repo, base, head, title, body string) (*PRInfo, error) {
 	// Take the pointers directly: wrapping through github.String trips the
 	// inline analyzer without adding anything.
@@ -266,6 +438,12 @@ func (s *Service) CreatePR(ctx context.Context, repo, base, head, title, body st
 		return nil, handleResponse(resp, err, fmt.Sprintf("create PR in %s/%s", s.cfg.Org, repo))
 	}
 	info := normalizePR(repo, pr)
+	if login, err := s.UserLogin(ctx); err == nil && login != "" {
+		// A PR is an issue as well: the assignees live on the issue
+		// endpoint, addressed by the same number.
+		_, _, _ = s.client.Issues.Update(ctx, s.cfg.Org, repo, info.Number,
+			github.UpdateIssueRequest{Assignees: []string{login}})
+	}
 	return &info, nil
 }
 

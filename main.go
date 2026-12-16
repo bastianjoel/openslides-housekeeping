@@ -248,7 +248,7 @@ func (c mergeCmd) Run(ac appCtx, cli *CLI) error {
 		if err != nil {
 			return err
 		}
-		summary, err := eng.GitHub().CheckSummaryFor(ctx, repo, info.HeadSHA)
+		summary, err := eng.GitHub().CheckSummaryFor(ctx, repo, info.HeadSHA, info.BaseRef)
 		if err != nil {
 			return err
 		}
@@ -300,6 +300,9 @@ func (c mergeCmd) Run(ac appCtx, cli *CLI) error {
 			continue
 		}
 		fmt.Printf("  %s/%s#%d: merged (%s)\n", eng.GitHub().Cfg().Org, t.Info.Repo, t.Info.Number, shortSHA(sha))
+		eng.CleanupMergedBranch(ctx, t.Info, func(format string, args ...any) {
+			fmt.Printf(format+"\n", args...)
+		})
 	}
 	return nil
 }

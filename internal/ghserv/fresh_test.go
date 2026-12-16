@@ -31,11 +31,12 @@ func newCachedTestService(t *testing.T, dir string, handler http.HandlerFunc) *S
 		t.Fatal(err)
 	}
 	return &Service{
-		client:      client,
-		cfg:         config.Default(),
-		cache:       cache.New(dir, true),
-		repoMethods: map[string]mergeMethods{},
-		branchCache: map[string]cachedBranches{},
+		client:          client,
+		cfg:             config.Default(),
+		cache:           cache.New(dir, true),
+		repoMethods:     map[string]mergeMethods{},
+		branchCache:     map[string]cachedBranches{},
+		protectionCache: map[string]cachedProtection{},
 	}
 }
 

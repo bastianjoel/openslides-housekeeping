@@ -129,12 +129,45 @@ func TestPipelineLabelStates(t *testing.T) {
 		{nil, "–"},
 		{&ghserv.CheckSummary{State: ghserv.CheckNone}, "– none"},
 		{&ghserv.CheckSummary{State: ghserv.CheckSuccess, Passed: 3}, "✔ 3"},
+		{&ghserv.CheckSummary{State: ghserv.CheckSuccess, Passed: 3, Failed: 1, Required: true}, "✔ 3 +1"},
+		{&ghserv.CheckSummary{State: ghserv.CheckSuccess, Passed: 2, Pending: 1, Required: true}, "✔ 2 +1"},
 		{&ghserv.CheckSummary{State: ghserv.CheckFailure, Failed: 2, Total: 7}, "✘ 2/7"},
 		{&ghserv.CheckSummary{State: ghserv.CheckPending, Pending: 1}, "◐ 1"},
 	}
 	for _, c := range cases {
 		if got := ansi.ReplaceAllString(pipelineLabel(c.summary), ""); got != c.want {
 			t.Errorf("pipelineLabel(%+v) = %q, want %q", c.summary, got, c.want)
+		}
+	}
+}
+
+func TestChecksLabelRequiredAware(t *testing.T) {
+	ansi := regexp.MustCompile("\x1b\\[[0-9;]*m")
+	cases := []struct {
+		summary *ghserv.CheckSummary
+		want    string
+	}{
+		{
+			&ghserv.CheckSummary{State: ghserv.CheckSuccess, Passed: 3, Failed: 1, Required: true},
+			"✔ pass (3 +1)",
+		},
+		{
+			&ghserv.CheckSummary{State: ghserv.CheckFailure, Required: true,
+				RequiredFailed: 1, Failed: 2, Total: 7},
+			"✘ 1 required failed (2/7)",
+		},
+		{
+			&ghserv.CheckSummary{State: ghserv.CheckFailure, Failed: 2, Total: 7},
+			"✘ fail (2/7)",
+		},
+		{
+			&ghserv.CheckSummary{State: ghserv.CheckPending, Required: true, RequiredPending: 2},
+			"◐ running (2 required)",
+		},
+	}
+	for _, c := range cases {
+		if got := ansi.ReplaceAllString(checksLabel(c.summary), ""); got != c.want {
+			t.Errorf("checksLabel(%+v) = %q, want %q", c.summary, got, c.want)
 		}
 	}
 }

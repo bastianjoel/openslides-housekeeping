@@ -116,7 +116,7 @@ func scanRepoPRs(ctx context.Context, eng *Engine, cfg *config.Config, repo stri
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			summary, err := eng.GitHub().CheckSummaryFor(ctx, entries[i].Info.Repo, entries[i].Info.HeadSHA)
+			summary, err := eng.GitHub().CheckSummaryFor(ctx, entries[i].Info.Repo, entries[i].Info.HeadSHA, entries[i].Info.BaseRef)
 			mu.Lock()
 			entries[i].Checks = summary
 			entries[i].Err = err
@@ -252,18 +252,18 @@ func OpenUpdatePRsByBranch(ctx context.Context, eng *Engine, extraRepos []string
 	// simply keeps no check state.
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, 6)
-	for _, prs := range index {
+	for baseRef, prs := range index {
 		for i := range prs {
 			wg.Add(1)
-			go func(pr *OpenUpdatePR) {
+			go func(pr *OpenUpdatePR, baseRef string) {
 				defer wg.Done()
 				sem <- struct{}{}
 				defer func() { <-sem }()
-				summary, err := eng.GitHub().CheckSummaryFor(ctx, pr.Repo, pr.HeadSHA)
+				summary, err := eng.GitHub().CheckSummaryFor(ctx, pr.Repo, pr.HeadSHA, baseRef)
 				if err == nil {
 					pr.Checks = summary
 				}
-			}(&prs[i])
+			}(&prs[i], baseRef)
 		}
 	}
 	wg.Wait()
@@ -311,8 +311,15 @@ func MergeBlocker(pr PRWithChecks) (string, bool) {
 	}
 	switch pr.Checks.State {
 	case ghserv.CheckFailure:
+		if pr.Checks.Required {
+			return fmt.Sprintf("%d required checks failed (%d of %d in total)",
+				pr.Checks.RequiredFailed, pr.Checks.Failed, pr.Checks.Total), false
+		}
 		return fmt.Sprintf("%d of %d checks failed", pr.Checks.Failed, pr.Checks.Total), false
 	case ghserv.CheckPending:
+		if pr.Checks.Required {
+			return fmt.Sprintf("%d required checks still running", pr.Checks.RequiredPending), false
+		}
 		return fmt.Sprintf("%d checks still running", pr.Checks.Pending), false
 	case ghserv.CheckNone:
 		return "no checks reported yet", false
@@ -321,4 +328,28 @@ func MergeBlocker(pr PRWithChecks) (string, bool) {
 		return "PR is not cleanly mergeable (" + info.MergeableState + ")", false
 	}
 	return "", true
+}
+
+// CleanupMergedBranch deletes the head branch of a merged update PR from
+// the fork it lives on. The dep/ branches are scratch space for update PRs;
+// without cleanup they pile up on the fork. Only the user's own fork can be
+// cleaned up — the token cannot delete branches of other people's forks,
+// like the automation bot's. The cleanup is best effort: a failed delete
+// never fails the merge and only reports through logf.
+func (e *Engine) CleanupMergedBranch(ctx context.Context, info ghserv.PRInfo, logf func(string, ...any)) {
+	if !strings.HasPrefix(info.HeadRef, "dep/") {
+		return
+	}
+	login, err := e.gh.UserLogin(ctx)
+	if err != nil {
+		return
+	}
+	if info.HeadOwner != login {
+		return
+	}
+	if err := e.gh.DeleteBranch(ctx, login, info.Repo, info.HeadRef); err != nil {
+		logf("  warning: could not delete branch %s: %v", info.HeadRef, err)
+		return
+	}
+	logf("  deleted branch %s from your fork", info.HeadRef)
 }

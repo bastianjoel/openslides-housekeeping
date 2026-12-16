@@ -36,11 +36,12 @@ func newTestService(t *testing.T, handler http.HandlerFunc) *Service {
 		t.Fatal(err)
 	}
 	s := &Service{
-		client:      client,
-		cfg:         config.Default(),
-		cache:       cache.New("", false),
-		repoMethods: map[string]mergeMethods{},
-		branchCache: map[string]cachedBranches{},
+		client:          client,
+		cfg:             config.Default(),
+		cache:           cache.New("", false),
+		repoMethods:     map[string]mergeMethods{},
+		branchCache:     map[string]cachedBranches{},
+		protectionCache: map[string]cachedProtection{},
 	}
 	obs.svc = s
 	return s

@@ -28,10 +28,11 @@ type Service struct {
 
 	// mu guards the in-process caches: the TUI checks branches and PRs
 	// from several goroutines at once.
-	mu          sync.Mutex
-	repoMethods map[string]mergeMethods
-	branchCache map[string]cachedBranches
-	userLogin   string
+	mu              sync.Mutex
+	repoMethods     map[string]mergeMethods
+	branchCache     map[string]cachedBranches
+	protectionCache map[string]cachedProtection
+	userLogin       string
 
 	// gatesMu guards gates, which serialize the fresh fetches of one cache
 	// key so concurrent reports of a sweep do not duplicate them.
@@ -90,12 +91,13 @@ func New(ctx context.Context, cfg *config.Config) (*Service, error) {
 		return nil, fmt.Errorf("create github client: %w", err)
 	}
 	obs.svc = &Service{
-		client:      client,
-		cfg:         cfg,
-		token:       token,
-		cache:       cache.New(cfg.CacheDir, !cfg.NoCache),
-		repoMethods: map[string]mergeMethods{},
-		branchCache: map[string]cachedBranches{},
+		client:          client,
+		cfg:             cfg,
+		token:           token,
+		cache:           cache.New(cfg.CacheDir, !cfg.NoCache),
+		repoMethods:     map[string]mergeMethods{},
+		branchCache:     map[string]cachedBranches{},
+		protectionCache: map[string]cachedProtection{},
 	}
 	return obs.svc, nil
 }
@@ -106,11 +108,12 @@ func New(ctx context.Context, cfg *config.Config) (*Service, error) {
 // here, so no request events are reported.
 func NewWithClient(cfg *config.Config, client *github.Client) *Service {
 	return &Service{
-		client:      client,
-		cfg:         cfg,
-		cache:       cache.New(cfg.CacheDir, !cfg.NoCache),
-		repoMethods: map[string]mergeMethods{},
-		branchCache: map[string]cachedBranches{},
+		client:          client,
+		cfg:             cfg,
+		cache:           cache.New(cfg.CacheDir, !cfg.NoCache),
+		repoMethods:     map[string]mergeMethods{},
+		branchCache:     map[string]cachedBranches{},
+		protectionCache: map[string]cachedProtection{},
 	}
 }
 

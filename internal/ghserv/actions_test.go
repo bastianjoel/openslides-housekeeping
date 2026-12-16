@@ -75,3 +75,41 @@ func TestWorkflowRunFailed(t *testing.T) {
 		}
 	}
 }
+
+func TestDeleteBranch(t *testing.T) {
+	var deleted []string
+	s := newTestService(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodDelete &&
+			r.URL.Path == "/repos/testuser/openslides-client/git/refs/heads/dep/update-go-main":
+			deleted = append(deleted, r.URL.Path)
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodDelete &&
+			r.URL.Path == "/repos/testuser/openslides-client/git/refs/heads/gone":
+			w.WriteHeader(http.StatusNotFound)
+		case r.Method == http.MethodDelete &&
+			r.URL.Path == "/repos/other/openslides-client/git/refs/heads/dep/x":
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"message": "Resource not accessible by personal access token"}`))
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+
+	ctx := context.Background()
+	if err := s.DeleteBranch(ctx, "testuser", "openslides-client", "dep/update-go-main"); err != nil {
+		t.Fatalf("DeleteBranch: %v", err)
+	}
+	// An already-gone branch is not an error: the goal state is reached.
+	if err := s.DeleteBranch(ctx, "testuser", "openslides-client", "gone"); err != nil {
+		t.Errorf("DeleteBranch of a missing branch: %v", err)
+	}
+	// A repo the token cannot write fails loudly.
+	if err := s.DeleteBranch(ctx, "other", "openslides-client", "dep/x"); err == nil {
+		t.Errorf("DeleteBranch on a forbidden repo: want an error")
+	}
+	if len(deleted) != 1 || deleted[0] != "/repos/testuser/openslides-client/git/refs/heads/dep/update-go-main" {
+		t.Errorf("deletes = %v", deleted)
+	}
+}

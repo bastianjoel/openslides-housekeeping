@@ -178,6 +178,21 @@ func (s *Service) HasBranch(ctx context.Context, repo, branch string) (bool, err
 	return true, nil
 }
 
+// DeleteBranch deletes a branch. A branch that is already gone is not an
+// error: the goal state (no branch) is reached either way.
+func (s *Service) DeleteBranch(ctx context.Context, owner, repo, branch string) error {
+	_, err := s.client.Git.DeleteRef(ctx, owner, repo, "refs/heads/"+branch)
+	if err == nil {
+		return nil
+	}
+	var errResp *github.ErrorResponse
+	if errors.As(err, &errResp) && errResp.Response != nil &&
+		errResp.Response.StatusCode == http.StatusNotFound {
+		return nil
+	}
+	return handleResponse(nil, err, fmt.Sprintf("delete branch %s/%s@%s", owner, repo, branch))
+}
+
 // BranchHead returns the commit SHA a branch points to.
 func (s *Service) BranchHead(ctx context.Context, repo, branch string) (string, error) {
 	refs, err := s.branchRefs(ctx, repo)

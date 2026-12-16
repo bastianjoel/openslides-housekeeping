@@ -28,14 +28,19 @@ It ships both an interactive **TUI** (the default) and a **CLI**.
   in the background, repo by repo, so merged PRs disappear and new ones
   appear without waiting for the full scan. Lists are refreshed manually
   (`r` in the TUI); the footer shows when they were last updated.
-- **Merging** — merges update PRs (squash by default) once all checks
-  passed. In the TUI several PRs can be marked (`space`) and merged in one
-  go (`m`); blocked PRs are listed as skipped instead of failing the rest.
+- **Merging** — merges update PRs (squash by default) once all *required*
+  checks passed (the required status checks of the branch protection; if
+  GitHub hides the protection, every check counts). Failing or running
+  non-required checks do not block. The `dep/` head branch of a merged PR
+  is deleted from your fork afterwards. In the TUI several PRs can be
+  marked (`space`) and merged in one go (`m`); blocked PRs are listed as
+  skipped instead of failing the rest.
 - **Sync** — for branches where services fell behind: commits the new pins
   (via `go get` + `go mod tidy` for go, git index update for meta), force
   pushes the bot-convention branch `dep/update-{go,meta}-<branch>` to
   **your fork** (created on demand if you don't have one yet) and opens
-  the update PR from `your-fork:dep/update-…` against the upstream repo.
+  the update PR from `your-fork:dep/update-…` against the upstream repo,
+  assigned to you.
   `--no-fork` pushes to the org repo instead (requires write access).
   With `--combined` (TUI sync tab: `c`) a repo lagging on both pins gets
   **one** PR updating openslides-go and openslides-meta together
@@ -186,10 +191,11 @@ Run `openslides-housekeeping` (no arguments). Four panes, switchable with
   `j/k` select, `enter` expand or collapse the details — commit
   range from base to head with the head commit's date, the PR URL and the
   per-check breakdown (which checks are still running or failed, worst
-  first) —, `space` marks a PR for bulk merging (●), `m` merges the marked
+  first; tagged required/optional when the branch protection is visible)
+  —, `space` marks a PR for bulk merging (●), `m` merges the marked
   PRs one after another (or the single selected PR when nothing is
-  marked; with confirmation, only when checks passed — blocked PRs are
-  listed as skipped), `x` clears the marks, `o` open in
+  marked; with confirmation, only when the required checks passed —
+  blocked PRs are listed as skipped), `x` clears the marks, `o` open in
   browser, `r` refresh manually. The footer shows when the list was last updated.
 - **Pins** — all configured branches with per-branch ✓/✗ status and a
   detail report of every pin. Branches without commits for more than three
@@ -225,14 +231,15 @@ Run `openslides-housekeeping` (no arguments). Four panes, switchable with
   "update all"; `s` reveals them. `j/k` select, `x` updates the selected
   branch and `u` all visible branches behind, each with confirmation: the
   tool merges `main` into the branch locally (in a throwaway clone), opens
-  (or reuses) the fork PR, waits for the CI of the merge commit, asks once
-  more and only then pushes the merge commit to the org feature branch
-  (fast-forward only — no force). Trivial conflicts resolve on their own:
-  a meta submodule pin keeps the feature side (aligning pins is the sync's
-  job) and generated files are regenerated from it in openslides-go.
-  Manual conflicts, red CI or a declined confirmation stop the update
-  before anything is written to the org repo. `r` refreshes the list, `o`
-  opens the PR of the last result, `v` toggles the log.
+  (or reuses) the fork PR — assigned to you — waits for the required CI
+  checks of the branch's merge commit (non-required checks may fail), asks
+  once more and only then pushes the merge commit to the org
+  feature branch (fast-forward only — no force). Trivial conflicts resolve
+  on their own: a meta submodule pin keeps the feature side (aligning pins
+  is the sync's job) and generated files are regenerated from it in
+  openslides-go. Manual conflicts, red CI or a declined confirmation stop
+  the update before anything is written to the org repo. `r` refreshes the
+  list, `o` opens the PR of the last result, `v` toggles the log.
 - **SSH passphrases** — when a sync step needs to push over SSH and your
   key is passphrase-protected, the TUI shows a passphrase prompt inline
   (type it in, `enter` confirms, `esc` cancels). No agent required.

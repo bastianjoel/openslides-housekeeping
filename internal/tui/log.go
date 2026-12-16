@@ -66,6 +66,15 @@ type logActionMsg struct {
 // logInfoMsg carries a free text line (sync progress output).
 type logInfoMsg string
 
+// progressLogf returns a logf that sends every formatted line to the
+// activity log as free text — for background work that reports through a
+// housekeeping style progress callback.
+func progressLogf(ui *UI) func(string, ...any) {
+	return func(format string, args ...any) {
+		ui.Send(logInfoMsg(fmt.Sprintf(format, args...)))
+	}
+}
+
 // addRequest records the start or completion of one API request.
 func (l *activityLog) addRequest(ev ghserv.RequestEvent) {
 	if ev.Start {
