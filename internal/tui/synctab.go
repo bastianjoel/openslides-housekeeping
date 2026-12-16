@@ -106,8 +106,8 @@ func (t *syncTab) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		t.planErr = ""
 		t.results = nil
 		t.logs = nil
-		t.ui.SetStatus(fmt.Sprintf("plan for %s: %d actionable item(s) of %d",
-			msg.plan.Branch, len(msg.plan.Actionable()), len(msg.plan.Items)), false)
+		t.ui.SetStatus(fmt.Sprintf("plan for %s: %d actionable item%s of %d",
+			msg.plan.Branch, len(msg.plan.Actionable()), plural(len(msg.plan.Actionable())), len(msg.plan.Items)), false)
 		return nil, nil
 
 	case syncLogMsg:
@@ -202,18 +202,28 @@ func (t *syncTab) requestExecute() {
 	// Snapshot the flag: the event loop toggles it (v) while the run is
 	// in flight, the worker goroutine must not read shared state.
 	verbose := t.ui.Cfg.Verbose
-	actionable := len(plan.Actionable())
+	actionables := plan.Actionable()
 	logLabel := "sync " + req.Branch
 	if dry {
 		logLabel += " (dry-run)"
+	}
+	confirm := fmt.Sprintf("%s branch %s (%d actionable of %d items, dry-run=%s)?",
+		map[bool]string{true: "Dry-run sync", false: "Execute sync"}[dry],
+		req.Branch, len(actionables), len(plan.Items), onOff(dry))
+	if len(actionables) > 1 {
+		// Several repos are in play: list them so the confirmation
+		// says what it touches, not just how much.
+		items := make([]string, 0, len(actionables))
+		for _, item := range actionables {
+			items = append(items, fmt.Sprintf("%s — %s via %s", item.Repo, item.Kind, item.HeadBranch))
+		}
+		confirm = strings.Join(bulletLines(confirm, items, 10), "\n")
 	}
 	// The flag goes up before the confirmation: while the dialog is open no
 	// second run can start, and declining takes the flag back down.
 	t.running = true
 	t.ui.Confirm(
-		fmt.Sprintf("%s branch %s (%d actionable of %d items, dry-run=%s)?",
-			map[bool]string{true: "Dry-run sync", false: "Execute sync"}[dry],
-			req.Branch, actionable, len(plan.Items), onOff(dry)),
+		confirm,
 		func() tea.Msg {
 			t.ui.Send(logActionMsg{label: logLabel})
 			logs := make(chan string, 256)
@@ -360,35 +370,26 @@ func (t *syncTab) View(width, height int) string {
 	}
 
 	// Results / logs.
-	if len(t.results) > 0 {
-		b.WriteString(styleHeaderCell.Render(" RESULTS") + "\n")
-		for _, r := range t.results {
-			var line string
-			switch {
-			case !r.OK:
-				line = styleErr.Render("✘ " + r.Message)
-			case r.PRURL != "":
-				line = styleOK.Render("✔ "+r.Message+" ") + styleDim.Render(r.PRURL)
-			default:
-				line = styleOK.Render("✔ " + r.Message)
-			}
-			b.WriteString("  " + cell(r.Item.Repo, 26) + " " + line + "\n")
+	if rows := syncResultRows(t.results); len(rows) > 0 {
+		for _, line := range renderResults(rows) {
+			b.WriteString(line + "\n")
 		}
-	} else if len(t.logs) > 0 {
-		b.WriteString(styleHeaderCell.Render(" LOG") + "\n")
-		room := height - strings.Count(b.String(), "\n") - 2
-		if room < 1 {
-			room = 1
-		}
-		if room > len(t.logs) {
-			room = len(t.logs)
-		}
-		for _, line := range t.logs[len(t.logs)-room:] {
-			b.WriteString(styleDim.Render("  "+line) + "\n")
+	} else {
+		for _, line := range renderLogTail(t.logs, height, strings.Count(b.String(), "\n")) {
+			b.WriteString(line + "\n")
 		}
 	}
 
 	return fitLines(b.String(), height)
+}
+
+// syncResultRows adapts the sync results to the shared result rows.
+func syncResultRows(results []housekeeping.SyncResult) []resultRow {
+	rows := make([]resultRow, 0, len(results))
+	for _, r := range results {
+		rows = append(rows, resultRow{target: r.Item.Repo, ok: r.OK, msg: r.Message, url: r.PRURL})
+	}
+	return rows
 }
 
 func onOff(b bool) string {

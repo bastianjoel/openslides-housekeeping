@@ -3,7 +3,11 @@ package tui
 import (
 	"fmt"
 	"regexp"
+	"strings"
 	"testing"
+	"time"
+
+	"charm.land/lipgloss/v2"
 
 	"github.com/OpenSlides/openslides-housekeeping/internal/ghserv"
 	"github.com/OpenSlides/openslides-housekeeping/internal/housekeeping"
@@ -154,5 +158,105 @@ func TestOpenPRFor(t *testing.T) {
 	}
 	if pr := tab.openPRFor("main", "openslides-client", ""); pr != nil {
 		t.Errorf("empty kind matched: %+v", pr)
+	}
+}
+
+func TestPRSColumnsFitTerminal(t *testing.T) {
+	// Wide terminals keep the generous default columns.
+	repo, title, checks := prsColumns(120)
+	if repo != 26 || title != 62 || checks != 18 {
+		t.Errorf("wide columns = %d/%d/%d, want 26/62/18", repo, title, checks)
+	}
+
+	// On narrow terminals rows must fit the terminal width exactly,
+	// keeping the title column at its floor.
+	for _, width := range []int{48, 56, 64, 72, 80} {
+		repo, title, checks := prsColumns(width)
+		total := 4 + repo + 6 + title + checks + 4 // marker + separators
+		if total > width {
+			t.Errorf("columns %d/%d/%d overflow width %d (total %d)", repo, title, checks, width, total)
+		}
+		if title < prsMinTitle {
+			t.Errorf("title column %d below floor %d at width %d", title, prsMinTitle, width)
+		}
+		if repo < 12 || checks < 8 {
+			t.Errorf("column collapsed: repo=%d checks=%d at width %d", repo, checks, width)
+		}
+	}
+}
+
+func TestPRSPositionIndicator(t *testing.T) {
+	now := time.Now()
+	tab := &prsTab{
+		entries: []housekeeping.PRWithChecks{pr("a", 1), pr("a", 2), pr("b", 3)},
+		last:    now,
+	}
+	if got := tab.InfoLabel(); !strings.HasPrefix(got, "1/3") {
+		t.Errorf("initial position label = %q, want 1/3 prefix", got)
+	}
+	tab.cursor = 2
+	if got := tab.InfoLabel(); !strings.HasPrefix(got, "3/3") {
+		t.Errorf("cursor label = %q, want 3/3 prefix", got)
+	}
+	// The timestamp still rides along.
+	if !strings.Contains(tab.InfoLabel(), "PRs updated") {
+		t.Errorf("position label lost the timestamp: %q", tab.InfoLabel())
+	}
+	// While busy, the progress label wins over the position.
+	tab.busy = "restarting"
+	if got := tab.InfoLabel(); got != "restarting…" {
+		t.Errorf("busy label = %q, want progress", got)
+	}
+	// Without entries there is no position at all.
+	empty := &prsTab{last: now}
+	if got := empty.InfoLabel(); strings.Contains(got, "/") {
+		t.Errorf("empty tab shows a position: %q", got)
+	}
+}
+
+func TestPRSGroupHeaderCounts(t *testing.T) {
+	stub := newUIStub()
+	tab := newPRsTab(stub.ui)
+	// Grouped by base branch, with the groups adjacent like the real
+	// (sorted) entry order; the count spans the whole group.
+	tab.entries = []housekeeping.PRWithChecks{
+		prOn("a", 1, "main"),
+		prOn("b", 2, "main"),
+		prOn("d", 4, "main"),
+		prOn("c", 3, "stable/4"),
+	}
+	out := tab.View(120, 12)
+	if !strings.Contains(out, "MAIN · 3 s") {
+		t.Errorf("group header misses the count:\n%s", out)
+	}
+	if !strings.Contains(out, "STABLE/4 · 1") {
+		t.Errorf("single-entry group header wrong:\n%s", out)
+	}
+	// The header appears once per group.
+	if n := strings.Count(out, "MAIN ·"); n != 1 {
+		t.Errorf("main group header appears %d times, want 1", n)
+	}
+}
+
+func TestPRSHelpMentionsExpand(t *testing.T) {
+	stub := newUIStub()
+	tab := newPRsTab(stub.ui)
+	if !strings.Contains(tab.Help(), "enter: details") {
+		t.Errorf("help omits enter:\n%s", tab.Help())
+	}
+}
+
+func TestPRSOverflowIndicator(t *testing.T) {
+	stub := newUIStub()
+	tab := newPRsTab(stub.ui)
+	for i := 1; i <= 30; i++ {
+		tab.entries = append(tab.entries, prOn(fmt.Sprintf("repo-%02d", i), i, "main"))
+	}
+	out := tab.View(100, 8)
+	if !strings.Contains(out, "more below") {
+		t.Errorf("clipped list shows no overflow hint:\n%s", out)
+	}
+	if n := lipgloss.Height(out); n > 8 {
+		t.Errorf("view is %d lines, want at most 8", n)
 	}
 }

@@ -29,7 +29,7 @@ var (
 var (
 	styleTitle      = lipgloss.NewStyle().Bold(true).Foreground(colorPink)
 	styleTab        = lipgloss.NewStyle().Foreground(colorDim)
-	styleActiveTab  = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("230")).Background(lipgloss.Color("97"))
+	styleActiveTab  = lipgloss.NewStyle().Bold(true).Foreground(colorAccent)
 	styleFooter     = lipgloss.NewStyle().Foreground(colorDim)
 	styleHeaderCell = lipgloss.NewStyle().Bold(true).Foreground(colorDim)
 	styleDim        = lipgloss.NewStyle().Foreground(colorDim)
@@ -58,11 +58,9 @@ func applyBackground(isDark bool) {
 
 	styleTitle = lipgloss.NewStyle().Bold(true).Foreground(colorPink)
 	styleTab = lipgloss.NewStyle().Foreground(colorDim)
-	if isDark {
-		styleActiveTab = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("230")).Background(lipgloss.Color("97"))
-	} else {
-		styleActiveTab = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#ffffff")).Background(lipgloss.Color("#0969da"))
-	}
+	// The active tab is bold + accent, not a background pill: lighter on
+	// the eye, and bold keeps it readable on monochrome terminals.
+	styleActiveTab = lipgloss.NewStyle().Bold(true).Foreground(colorAccent)
 	styleFooter = lipgloss.NewStyle().Foreground(colorDim)
 	styleHeaderCell = lipgloss.NewStyle().Bold(true).Foreground(colorDim)
 	styleDim = lipgloss.NewStyle().Foreground(colorDim)

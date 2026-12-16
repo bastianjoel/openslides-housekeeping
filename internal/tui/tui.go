@@ -68,7 +68,19 @@ type Tab interface {
 	InfoLabel() string
 }
 
+// Minimum grid the layout can render sanely. Below it the UI is replaced by
+// a polite resize hint instead of a cramped, overlapping layout.
+const (
+	minTerminalWidth  = 48
+	minTerminalHeight = 8
+)
+
 type spinnerTickMsg time.Time
+
+// statusTTL is how long an informational status stays in the footer before
+// it fades out. Errors stay until the next status replaces them: they ask
+// for attention.
+const statusTTL = 10 * time.Second
 
 func spinnerTick() tea.Cmd {
 	return tea.Tick(120*time.Millisecond, func(t time.Time) tea.Msg {
@@ -93,6 +105,7 @@ type Model struct {
 type rootState struct {
 	status        string
 	statusIsErr   bool
+	statusAt      time.Time // when the status was set (drives the fade-out)
 	help          bool
 	confirmText   string
 	confirmRun    tea.Cmd
@@ -146,6 +159,7 @@ func Run(_ context.Context, eng *housekeeping.Engine) error {
 	ui.SetStatus = func(msg string, isErr bool) {
 		m.st.status = msg
 		m.st.statusIsErr = isErr
+		m.st.statusAt = time.Now()
 	}
 	ui.Confirm = func(text string, run tea.Cmd, cancel func()) {
 		m.st.confirmText = text
@@ -191,6 +205,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case spinnerTickMsg:
 		m.st.spinnerIdx++
+		// Informational statuses fade out so an idle UI stays calm; the
+		// tick is already running, so the fade needs no extra timer.
+		if m.st.status != "" && !m.st.statusIsErr && time.Since(m.st.statusAt) > statusTTL {
+			m.st.status = ""
+		}
 		return m, spinnerTick()
 
 	case logRequestMsg:
@@ -314,11 +333,9 @@ func (m Model) updateConfirm(key tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	switch key.String() {
 	case "y", "Y", "enter":
 		run := m.st.confirmRun
-		cancel := m.st.confirmCancel
 		m.st.confirmText = ""
 		m.st.confirmRun = nil
 		m.st.confirmCancel = nil
-		_ = cancel
 		return m, run
 	case "n", "N", "esc":
 		cancel := m.st.confirmCancel
@@ -327,6 +344,7 @@ func (m Model) updateConfirm(key tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		m.st.confirmCancel = nil
 		m.st.status = "cancelled"
 		m.st.statusIsErr = false
+		m.st.statusAt = time.Now()
 		if cancel != nil {
 			cancel()
 		}
@@ -363,6 +381,11 @@ func (m Model) layout() string {
 	if m.width == 0 || m.height == 0 {
 		return "starting…"
 	}
+	if m.width < minTerminalWidth || m.height < minTerminalHeight {
+		hint := fmt.Sprintf("terminal too small — need at least %d×%d (now %d×%d), resize to continue",
+			minTerminalWidth, minTerminalHeight, m.width, m.height)
+		return lipgloss.Place(m.width, m.height, lipgloss.Center, lipgloss.Center, styleDim.Render(hint))
+	}
 
 	header := m.renderHeader()
 	footer := m.renderFooter()
@@ -397,9 +420,12 @@ func (m Model) layout() string {
 		content = renderOverlay(m.width, contentHeight, content,
 			m.st.confirmText, "y: confirm   n/esc: cancel")
 	} else if m.st.help {
-		content = renderOverlay(m.width, contentHeight, content,
+		content = renderOverlayBody(m.width, contentHeight, content,
 			"Help — "+m.tabs[m.active].Name(),
-			m.tabs[m.active].Help()+"\n\nGlobal: 1-4 or tab: switch panes · v: activity log · ?: help · ctrl+c: quit\n\nany key closes this help")
+			renderHelpBody(max(20, m.width-10),
+				m.tabs[m.active].Help(),
+				// v is already in every tab's help with its live state.
+				"1-4/tab: switch panes · ?: this help · ctrl+c: quit\n\nany key closes this help"))
 	}
 
 	return lipgloss.JoinVertical(lipgloss.Left, header, content, footer)
@@ -407,8 +433,8 @@ func (m Model) layout() string {
 
 func (m Model) renderHeader() string {
 	org := m.ui.Cfg.Org
-	title := styleTitle.Render(" OpenSlides Housekeeping ") +
-		styleDim.Render(" · "+org+" ")
+	title := styleTitle.Render("OpenSlides Housekeeping") +
+		styleDim.Render(" · "+org)
 	if !m.ui.Eng.GitHub().Authenticated() {
 		title += styleWarn.Render(" · no GitHub token (read-only, rate limited)")
 	}
@@ -422,9 +448,15 @@ func (m Model) renderHeader() string {
 			tabsBar += styleTab.Render(" " + label + " ")
 		}
 	}
-	// Same single-line guarantee as the footer: clamp to the terminal width
-	// so long titles or warnings never wrap.
+
+	// One line: brand flush left, tabs flush right — the stacked header
+	// would cost the content area a row. Narrow terminals (or the token
+	// warning) fall back to the stacked layout.
 	clamp := lipgloss.NewStyle().MaxWidth(m.width)
+	if w := lipgloss.Width(title) + 2 + lipgloss.Width(tabsBar); w <= m.width {
+		pad := strings.Repeat(" ", m.width-lipgloss.Width(tabsBar)-lipgloss.Width(title))
+		return clamp.Render(title + pad + tabsBar)
+	}
 	return lipgloss.JoinVertical(lipgloss.Left,
 		clamp.Render(title),
 		clamp.Render(lipgloss.NewStyle().PaddingLeft(1).Render(tabsBar)),
@@ -440,9 +472,15 @@ func (m Model) renderFooter() string {
 
 	status := m.st.status
 	if status != "" {
-		if m.st.statusIsErr {
+		working := m.tabs[m.active].SpinnerActive() || (m.ui.Log.open && m.ui.Log.activeCount() > 0)
+		switch {
+		case m.st.statusIsErr:
 			status = styleErr.Render("✘ " + status)
-		} else {
+		case working:
+			// Work in progress: the spinner next to it already signals
+			// activity — a ✔ would claim the message is done.
+			status = styleDim.Render(status)
+		default:
 			status = styleOK.Render("✔ " + status)
 		}
 	}
@@ -478,7 +516,8 @@ func (m Model) renderFooter() string {
 
 // wrapText greedily wraps plain text at word boundaries so each line fits
 // width display columns. Overlay bodies are plain text, so no ANSI handling
-// is needed.
+// is needed. Leading indentation survives, and bullet lines ("• …") wrap
+// with their continuations aligned under the text, so lists read as lists.
 func wrapText(s string, width int) string {
 	if width < 1 {
 		return s
@@ -489,16 +528,27 @@ func wrapText(s string, width int) string {
 			out = append(out, "")
 			continue
 		}
-		line := ""
-		for _, word := range strings.Fields(para) {
-			switch {
-			case line == "":
-				line = word
-			case lipgloss.Width(line)+1+lipgloss.Width(word) <= width:
-				line += " " + word
-			default:
+		indent := para[:len(para)-len(strings.TrimLeft(para, " \t"))]
+		rest := strings.TrimLeft(para, " \t")
+		cont := indent
+		bullet := ""
+		if strings.HasPrefix(rest, "• ") {
+			bullet = "• "
+			cont = indent + "  "
+			rest = rest[len(bullet):]
+		}
+		words := strings.Fields(rest)
+		if len(words) == 0 {
+			out = append(out, indent+bullet)
+			continue
+		}
+		line := indent + bullet + words[0]
+		for _, w := range words[1:] {
+			if lipgloss.Width(line)+1+lipgloss.Width(w) <= width {
+				line += " " + w
+			} else {
 				out = append(out, line)
-				line = word
+				line = cont + w
 			}
 		}
 		out = append(out, line)
@@ -506,20 +556,76 @@ func wrapText(s string, width int) string {
 	return strings.Join(out, "\n")
 }
 
-// renderOverlay draws a centered box on top of the current content.
+// renderOverlay draws a centered box on top of the current content. The
+// body is plain text and gets word-wrapped to the box width.
 func renderOverlay(width, height int, content, title, body string) string {
+	return renderOverlayBody(width, height, content, title, wrapText(body, max(20, width-10)))
+}
+
+// renderOverlayBody draws the centered box with an already formatted body.
+func renderOverlayBody(width, height int, content, title, body string) string {
 	// Total box width = inner + padding (2+2) + border (1+1); keep the box
 	// inside width-4 so the MaxWidth safety net never eats the right border.
-	inner := max(20, width-10)
 	box := lipgloss.NewStyle().
 		Border(lipgloss.RoundedBorder()).
 		BorderForeground(colorPink).
 		Padding(1, 2).
 		MaxWidth(width - 4).
-		Render(styleTitle.Render(title) + "\n\n" + wrapText(body, inner))
+		Render(styleTitle.Render(title) + "\n\n" + body)
 
 	return lipgloss.Place(width, height, lipgloss.Center, lipgloss.Center, box,
 		lipgloss.WithWhitespaceChars(" "),
 		lipgloss.WithWhitespaceStyle(lipgloss.NewStyle().Background(colorOverlay)),
 	)
+}
+
+// renderHelpBody formats keybinding help — "key: description" pairs joined
+// with " · " — as a two-column list with the keys in the accent color, so
+// the bindings scan like a table instead of a wall of text. Blank lines
+// separate the sections; lines without a "key: description" shape pass
+// through dim.
+func renderHelpBody(width int, sections ...string) string {
+	type pair struct{ key, desc string }
+	var pairs []pair
+	var loose []string
+	keyW := 0
+	for _, s := range sections {
+		for _, line := range strings.Split(s, "\n") {
+			if strings.TrimSpace(line) == "" {
+				if len(pairs)+len(loose) > 0 {
+					loose = append(loose, "")
+				}
+				continue
+			}
+			for _, p := range strings.Split(line, " · ") {
+				k, d, ok := strings.Cut(p, ": ")
+				if !ok {
+					loose = append(loose, p)
+					continue
+				}
+				pairs = append(pairs, pair{k, d})
+				if w := lipgloss.Width(k); w > keyW {
+					keyW = w
+				}
+			}
+		}
+	}
+
+	descW := width - keyW - 4
+	if descW < 10 {
+		descW = 10
+	}
+	var b strings.Builder
+	for _, pr := range pairs {
+		b.WriteString("  " + styleAccent.Render(cell(pr.key, keyW)) + "  " +
+			lipgloss.NewStyle().MaxWidth(descW).Render(pr.desc) + "\n")
+	}
+	for _, l := range loose {
+		if l == "" {
+			b.WriteString("\n")
+			continue
+		}
+		b.WriteString("  " + styleDim.Render(l) + "\n")
+	}
+	return strings.TrimRight(b.String(), "\n")
 }

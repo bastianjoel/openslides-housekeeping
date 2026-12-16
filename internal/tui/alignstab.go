@@ -108,14 +108,14 @@ func (t *alignTab) Help() string {
 	verbose := " · v: log(" + onOff(t.ui.Log.open) + ")"
 	if t.detail {
 		if n := t.markedForBranch(t.SelectedBranch()); n > 0 {
-			return fmt.Sprintf("j/k: pin · space: unmark · x: clear %d marks · p: PRs for marked · o: open PR · c: recheck · esc: back", n) + verbose
+			return fmt.Sprintf("j/k: pin · space: unmark · x: clear %d marks · p: PRs for marked · o: open PR · c: recheck · r: reload branches · esc: back", n) + verbose
 		}
-		return "j/k: pin · space: mark · o: open PR · p: PRs for all repos · c: recheck · esc: back" + verbose
+		return "j/k: pin · space: mark · o: open PR · p: PRs for all repos · c: recheck · r: reload branches · esc: back" + verbose
 	}
 	if n := t.markedForBranch(t.SelectedBranch()); n > 0 {
-		return "j/k: branch · enter: pin details · o: open PR · p: PRs for " + fmt.Sprint(n) + " marked · c: recheck · a: check all" + verbose
+		return fmt.Sprintf("j/k: branch · enter: pin details · o: open PR · p: PRs for %d marked · c: recheck · a: check all · r: reload branches", n) + verbose
 	}
-	return "j/k: branch · enter: pin details · o: open PR · p: all-repos PRs · c: recheck · a: check all" + verbose
+	return "j/k: branch · enter: pin details · o: open PR · p: all-repos PRs · c: recheck · a: check all · r: reload branches" + verbose
 }
 
 func (t *alignTab) InterceptsKeys() bool { return false }
@@ -187,7 +187,7 @@ func (t *alignTab) InfoLabel() string {
 		}
 	}
 	if pending > 0 {
-		return fmt.Sprintf("checking %d branch(es)…", pending)
+		return fmt.Sprintf("checking %d branch%s…", pending, plural(pending))
 	}
 	if t.updated.IsZero() {
 		return ""
@@ -276,7 +276,7 @@ func (t *alignTab) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		items := msg.items
 		if len(items) == 0 {
 			if msg.marked > 0 {
-				t.ui.SetStatus(fmt.Sprintf("none of the %d marked pin(s) needs an update on %s", msg.marked, msg.branch), false)
+				t.ui.SetStatus(fmt.Sprintf("none of the %d marked pin%s need%s an update on %s", msg.marked, plural(msg.marked), plural(msg.marked), msg.branch), false)
 			} else {
 				t.ui.SetStatus(fmt.Sprintf("%s: nothing to update on %s", msg.repo, msg.branch), false)
 			}
@@ -288,7 +288,7 @@ func (t *alignTab) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				t.ui.SetStatus(fmt.Sprintf("%s: %s", item.Repo, item.SkipReason), true)
 				return nil, nil
 			}
-			t.runPlan(item.Branch, fmt.Sprintf("%s (%s)", item.Repo, item.Kind), msg.marked,
+			t.runPlan(item.Branch, []string{fmt.Sprintf("%s (%s)", item.Repo, item.Kind)}, msg.marked,
 				&housekeeping.SyncPlan{Branch: item.Branch, Items: []housekeeping.SyncItem{item}})
 			return nil, nil
 		}
@@ -306,7 +306,7 @@ func (t *alignTab) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return nil, nil
 		}
 		plan := &housekeeping.SyncPlan{Branch: msg.branch, Items: items}
-		t.runPlan(msg.branch, strings.Join(names, ", "), msg.marked, plan)
+		t.runPlan(msg.branch, names, msg.marked, plan)
 		return nil, nil
 
 	case syncRunDoneMsg:
@@ -375,7 +375,7 @@ func (t *alignTab) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "x":
 			if n := len(t.marked); n > 0 {
 				t.marked = map[string]bool{}
-				t.ui.SetStatus(fmt.Sprintf("cleared %d mark(s)", n), false)
+				t.ui.SetStatus(fmt.Sprintf("cleared %d mark%s", n, plural(n)), false)
 			}
 			return nil, nil
 		case "o":
@@ -407,7 +407,7 @@ func (t *alignTab) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			t.ui.SetStatus("checking "+b+"…", false)
 			return nil, t.checkBranch(b)
-		case "a", "r":
+		case "a":
 			if t.SpinnerActive() {
 				return nil, nil // a sweep or an action is already running
 			}
@@ -416,6 +416,15 @@ func (t *alignTab) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			t.fetchLastCommits()
 			t.fetchOpenPRs()
 			return nil, nil
+		case "r":
+			// Reload the branch list itself: new branches only enter the
+			// list here (the report refresh does not re-collect branches).
+			if t.loading || t.SpinnerActive() {
+				return nil, nil
+			}
+			t.loading = true
+			t.ui.SetStatus("reloading branches…", false)
+			return nil, loadBranches(t.ui)
 		}
 	}
 	return nil, nil
@@ -634,8 +643,10 @@ func filterPlanItems(items []housekeeping.SyncItem, branch string, marks map[str
 	return filtered
 }
 
-// runPlan asks for confirmation and executes the plan.
-func (t *alignTab) runPlan(branch, label string, marked int, plan *housekeeping.SyncPlan) {
+// runPlan asks for confirmation and executes the plan. The names (one per
+// repo, e.g. "openslides-client (meta)") list what the run touches: a
+// single name stays inline, several get a bullet per line.
+func (t *alignTab) runPlan(branch string, names []string, marked int, plan *housekeeping.SyncPlan) {
 	eng := t.ui.Eng
 	// Snapshot the flag: the event loop toggles it (v) while the run is
 	// in flight, the command goroutine must not read shared state.
@@ -651,7 +662,12 @@ func (t *alignTab) runPlan(branch, label string, marked int, plan *housekeeping.
 	if allUpdate {
 		verb = "update the existing update PR branches"
 	}
+	label := strings.Join(names, ", ")
 	text := fmt.Sprintf("%s on %s — %s?", verb, branch, label)
+	if len(names) > 1 {
+		text = strings.Join(bulletLines(
+			fmt.Sprintf("%s on %s?", verb, branch), names, 10), "\n")
+	}
 	logLabel := "sync " + branch
 	run := func() tea.Msg {
 		t.ui.Send(logActionMsg{label: logLabel})
@@ -812,7 +828,8 @@ func (t *alignTab) renderBranchList(width, height int) string {
 		return b.String()
 	}
 
-	// Keep the cursor row inside the viewport.
+	// Keep the cursor row inside the viewport; clipped rows are announced
+	// instead of vanishing silently.
 	visible := height - 1
 	if visible < 1 {
 		visible = 1
@@ -825,8 +842,19 @@ func (t *alignTab) renderBranchList(width, height int) string {
 	if cursor >= start+visible {
 		start = cursor - visible + 1
 	}
+	end := min(start+visible, len(rows))
+	above, below := start, len(rows)-end
+	if above > 0 && end > start+1 {
+		end-- // the hint takes the place of the first visible row
+	}
+	if below > 0 && end > start+1 {
+		end-- // the hint takes the place of the last visible row
+	}
 
-	for i := start; i < len(rows) && i < start+visible; i++ {
+	if above > 0 {
+		b.WriteString(styleDim.Render("  ▴ "+fmt.Sprint(above)+" more above") + "\n")
+	}
+	for i := start; i < end; i++ {
 		row := rows[i]
 		if row.header {
 			label := fmt.Sprintf("STALE · no changes for %s", staleAgeLabel(t.ui.Cfg.StaleAfter))
@@ -852,6 +880,9 @@ func (t *alignTab) renderBranchList(width, height int) string {
 			marker = styleCursor.Render("▸ ")
 		}
 		b.WriteString(marker + glyph + " " + cell(branch, width-4) + "\n")
+	}
+	if below > 0 {
+		b.WriteString(styleDim.Render("  ▾ "+fmt.Sprint(below)+" more below") + "\n")
 	}
 	return fitLines(b.String(), height)
 }

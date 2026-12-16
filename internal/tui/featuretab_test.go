@@ -3,6 +3,7 @@ package tui
 import (
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -70,6 +71,43 @@ func TestFeatureUpdateVerboseToggleNoRace(t *testing.T) {
 		case <-done:
 		case <-deadline:
 			t.Fatal("feature update workers did not finish in time")
+		}
+	}
+}
+
+func TestFeatureUpdatePromptBullets(t *testing.T) {
+	stub := newUIStub()
+	tab := newFeatureTab(stub.ui)
+
+	// A single branch keeps the one-line form.
+	tab.requestUpdate([]housekeeping.FeatureBranch{
+		{Repo: "OpenSlides", Name: "feature/a", Behind: 2},
+	})
+	if stub.confirmed != 1 {
+		t.Fatalf("confirmations = %d, want 1", stub.confirmed)
+	}
+	if strings.Contains(stub.lastText, "•") {
+		t.Errorf("single branch got a bullet list: %q", stub.lastText)
+	}
+	stub.cancel() // the flag goes up with the dialog; take it back down
+
+	// Several branches list one bullet per repo/branch.
+	stub2 := newUIStub()
+	tab.ui = stub2.ui
+	tab.requestUpdate([]housekeeping.FeatureBranch{
+		{Repo: "OpenSlides", Name: "feature/a", Behind: 2},
+		{Repo: "openslides-client", Name: "feature/b", Behind: 1},
+	})
+	if stub2.confirmed != 1 {
+		t.Fatalf("confirmations = %d, want 1", stub2.confirmed)
+	}
+	for _, want := range []string{
+		"2 branches",
+		"  • OpenSlides/feature/a",
+		"  • openslides-client/feature/b",
+	} {
+		if !strings.Contains(stub2.lastText, want) {
+			t.Errorf("confirmation misses %q:\n%s", want, stub2.lastText)
 		}
 	}
 }

@@ -16,8 +16,13 @@ func TestApplyBackgroundSwapsPalette(t *testing.T) {
 	if got := styleDim.GetForeground(); got == dimDark {
 		t.Error("light background did not change the dim style")
 	}
-	if got := styleActiveTab.GetBackground(); got == nil {
-		t.Error("light background lost the active tab background")
+	// The active tab stays bold + accent (no background pill), so it must
+	// survive the palette swap with a light-readable accent.
+	if !styleActiveTab.GetBold() {
+		t.Error("active tab lost its bold emphasis")
+	}
+	if got := styleActiveTab.GetForeground(); got == nil {
+		t.Error("active tab lost its foreground")
 	}
 	lightDim := styleDim.GetForeground()
 

@@ -202,7 +202,9 @@ Run `openslides-housekeeping` (no arguments). Four panes, switchable with
   openslides-go update PRs for **all** repos of the branch in one go
   (skipping repos that are up to date or lack the branch), `c` rechecks
   the selected branch,
-  `a` rechecks all. Checks run on the initial load and then only manually;
+  `a` rechecks all and `r` reloads the branch list (picks up branches
+  created after startup). Checks run on the initial load and then only
+  manually;
   the footer shows the time of the last report. Non-blocking observations
   (e.g. openslides-go tracking an older meta commit while the services
   agree) are listed as ⚠ warnings and do not count as issues. Lagging
@@ -235,7 +237,9 @@ Run `openslides-housekeeping` (no arguments). Four panes, switchable with
   key is passphrase-protected, the TUI shows a passphrase prompt inline
   (type it in, `enter` confirms, `esc` cancels). No agent required.
 
-Global keys: `?` help, `q`/`esc` quit, `ctrl+c` quit.
+Global keys: `?` help, `q`/`esc` quit, `ctrl+c` quit. The UI needs at
+least 48×8 columns; below that it asks for a resize instead of rendering
+a cramped layout.
 
 ## Configuration
 

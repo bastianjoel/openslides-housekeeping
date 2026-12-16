@@ -71,9 +71,9 @@ func (t *prsTab) Name() string { return "PRs" }
 func (t *prsTab) Help() string {
 	verbose := " · v: log(" + onOff(t.ui.Log.open) + ")"
 	if len(t.marked) > 0 {
-		return fmt.Sprintf("space: unselect · m: merge %d selected · R: restart failed pipelines · x: clear · o: open · r: refresh", len(t.marked)) + verbose
+		return fmt.Sprintf("j/k: select · enter: details · space: unselect · m: merge %d selected · R: rerun failed · x: clear · o: open · r: refresh", len(t.marked)) + verbose
 	}
-	return "j/k: select · space: mark · m: merge · R: restart failed pipelines · o: open in browser · r: refresh" + verbose
+	return "j/k: select · enter: details · space: mark · m: merge · R: rerun failed · o: open · r: refresh" + verbose
 }
 
 func (t *prsTab) InterceptsKeys() bool { return false }
@@ -100,8 +100,8 @@ func (t *prsTab) OnEnter() tea.Cmd {
 	return nil
 }
 
-// InfoLabel shows refresh or action progress, or when the list was last
-// updated.
+// InfoLabel shows refresh or action progress, the cursor position in the
+// list, or when the list was last updated.
 func (t *prsTab) InfoLabel() string {
 	if t.busy != "" {
 		return t.busy + "…"
@@ -112,14 +112,22 @@ func (t *prsTab) InfoLabel() string {
 		}
 		return "loading PRs…"
 	}
-	if t.last.IsZero() {
-		return ""
+	pos := ""
+	if len(t.entries) > 0 {
+		pos = fmt.Sprintf("%d/%d", min(t.cursor+1, len(t.entries)), len(t.entries))
 	}
+	if t.last.IsZero() {
+		return pos
+	}
+	stamp := "PRs updated " + t.last.Format("15:04:05")
 	if t.fromCache {
 		// Only reachable when the background refresh failed.
-		return "showing cached PRs of " + t.last.Format("15:04:05")
+		stamp = "showing cached PRs of " + t.last.Format("15:04:05")
 	}
-	return "PRs updated " + t.last.Format("15:04:05")
+	if pos != "" {
+		return pos + " · " + stamp
+	}
+	return stamp
 }
 
 func (t *prsTab) ConsumesEsc() bool { return false }
@@ -441,12 +449,15 @@ func (t *prsTab) requestBulkMerge() {
 
 	eng := t.ui.Eng
 	org := t.ui.Cfg.Org
-	lines := []string{fmt.Sprintf("Merge %d PR%s:", len(entries), plural(len(entries)))}
+	prItems := make([]string, 0, len(entries))
 	for _, e := range entries {
-		lines = append(lines, fmt.Sprintf("  • %s/%s#%d — %s", org, e.Info.Repo, e.Info.Number, e.Info.Title))
+		prItems = append(prItems, fmt.Sprintf("%s/%s#%d — %s", org, e.Info.Repo, e.Info.Number, e.Info.Title))
 	}
+	lines := bulletLines(fmt.Sprintf("Merge %d PR%s:", len(entries), plural(len(entries))), prItems, 10)
 	for _, b := range blocked {
-		lines = append(lines, styleDim.Render("  – skipped "+b))
+		// Plain text: the confirmation overlay word-wraps its body, and
+		// embedded styles would leak across the wrapped lines.
+		lines = append(lines, "  – skipped "+b)
 	}
 	text := strings.Join(lines, "\n")
 
@@ -506,11 +517,13 @@ func (t *prsTab) requestRestart() {
 	}
 	eng := t.ui.Eng
 	org := t.ui.Cfg.Org
-	lines := []string{fmt.Sprintf("Restart the failed pipelines of %d PR%s:", len(entries), plural(len(entries)))}
+	prItems := make([]string, 0, len(entries))
 	for _, e := range entries {
-		lines = append(lines, fmt.Sprintf("  • %s/%s#%d — %s", org, e.Info.Repo, e.Info.Number, e.Info.Title))
+		prItems = append(prItems, fmt.Sprintf("%s/%s#%d — %s", org, e.Info.Repo, e.Info.Number, e.Info.Title))
 	}
-	text := strings.Join(lines, "\n")
+	text := strings.Join(bulletLines(
+		fmt.Sprintf("Restart the failed pipelines of %d PR%s:", len(entries), plural(len(entries))),
+		prItems, 10), "\n")
 
 	cmd := func() tea.Msg {
 		var notes []string
@@ -575,14 +588,20 @@ func (t *prsTab) View(width, height int) string {
 		return paddedMessage(width, height, "no open update PRs — everything merged 🎉")
 	}
 
-	tw := titleWidth(width)
+	repoW, titleW, checksW := prsColumns(width)
 	header := row(
 		styleHeaderCell.Render(cell("", 4)),
-		styleHeaderCell.Render(cell("REPO", 26)),
+		styleHeaderCell.Render(cell("REPO", repoW)),
 		styleHeaderCell.Render(cell("#", 6)),
-		styleHeaderCell.Render(cell("TITLE", tw)),
-		styleHeaderCell.Render(cell("CHECKS", 18)),
+		styleHeaderCell.Render(cell("TITLE", titleW)),
+		styleHeaderCell.Render(cell("CHECKS", checksW)),
 	)
+
+	// Entries per base branch, for the group headers.
+	groupCount := map[string]int{}
+	for _, e := range t.entries {
+		groupCount[e.Info.BaseRef]++
+	}
 
 	// Build all lines (group header + entry + its check details when
 	// expanded) and keep the selected entry inside the viewport.
@@ -592,12 +611,7 @@ func (t *prsTab) View(width, height int) string {
 	for i, e := range t.entries {
 		if e.Info.BaseRef != lastBase {
 			lastBase = e.Info.BaseRef
-			n := 0
-			for _, g := range t.entries {
-				if g.Info.BaseRef == e.Info.BaseRef {
-					n++
-				}
-			}
+			n := groupCount[e.Info.BaseRef]
 			label := fmt.Sprintf("%s · %d %s", strings.ToUpper(e.Info.BaseRef), n, plural(n))
 			lines = append(lines, styleHeaderCell.Render(cell(label, width)))
 		}
@@ -615,44 +629,86 @@ func (t *prsTab) View(width, height int) string {
 		if t.marked[entryKey(e.Info.Repo, e.Info.Number)] {
 			flag = styleAccent.Render("● ")
 		}
+		// The checks label is the last column: clamp it to the column so
+		// long labels never wrap the row on narrow terminals.
+		checks := lipgloss.NewStyle().MaxWidth(checksW).Render(checksLabel(e.Checks))
 		lines = append(lines, row(
 			marker+flag,
-			cell(e.Info.Repo, 26),
+			cell(e.Info.Repo, repoW),
 			cell(fmt.Sprintf("#%d", e.Info.Number), 6),
-			cell(e.Info.Title, tw),
-			checksLabel(e.Checks),
+			cell(e.Info.Title, titleW),
+			checks,
 		))
 		if expanded {
 			lines = append(lines, prDetailLines(e, width)...)
 			lines = append(lines, checkDetailLines(e.Checks, width)...)
 		}
 	}
-	if len(lines) > height {
-		start := cursorLine - height + 1
+	// Scroll window around the cursor. The table header takes the first
+	// row, and clipped rows are announced ("▾ N more") instead of vanishing
+	// silently.
+	above, below := 0, 0
+	rowsBudget := height - 1
+	if rowsBudget < 1 {
+		rowsBudget = 1
+	}
+	if len(lines) > rowsBudget {
+		start := cursorLine - rowsBudget + 1
 		if start < 0 {
 			start = 0
 		}
-		if start > len(lines)-height {
-			start = len(lines) - height
+		if start > len(lines)-rowsBudget {
+			start = len(lines) - rowsBudget
 		}
-		lines = lines[start : start+height]
+		end := min(start+rowsBudget, len(lines))
+		above, below = start, len(lines)-end
+		lines = lines[start:end]
+	}
+
+	// The hints take the place of the rows they announce, so the total
+	// stays within the pane height.
+	if above > 0 && len(lines) > 0 {
+		lines = lines[1:]
+	}
+	if below > 0 && len(lines) > 0 {
+		lines = lines[:len(lines)-1]
 	}
 
 	var b strings.Builder
 	b.WriteString(header + "\n")
+	if above > 0 {
+		b.WriteString(styleDim.Render("  ▴ "+fmt.Sprint(above)+" more above") + "\n")
+	}
 	for _, l := range lines {
 		b.WriteString(l + "\n")
+	}
+	if below > 0 {
+		b.WriteString(styleDim.Render("  ▾ "+fmt.Sprint(below)+" more below") + "\n")
 	}
 	return fitLines(b.String(), height)
 }
 
-func titleWidth(width int) int {
-	// marker/flag column, repo, number, checks and the four separators.
-	w := width - 4 - 26 - 6 - 18 - 4
-	if w < 10 {
-		w = 10
+// prsMinTitle is the smallest title column the PR table keeps, so rows
+// stay readable on narrow terminals.
+const prsMinTitle = 10
+
+// prsColumns returns the repo, title and checks column widths of the PR
+// table for a terminal of the given width. On narrow terminals the repo
+// and checks columns shrink (the title keeps prsMinTitle columns) so a row
+// never overflows the screen.
+func prsColumns(width int) (repo, title, checks int) {
+	repo, checks = 26, 18
+	// Fixed: marker/flag column (4), number column (6), four separators.
+	avail := width - 4 - 6 - 4
+	if short := repo + checks + prsMinTitle - avail; short > 0 {
+		if d := min(short, checks-8); d > 0 {
+			checks -= d
+			short -= d
+		}
+		repo -= min(short, repo-12)
 	}
-	return w
+	title = avail - repo - checks
+	return repo, max(title, prsMinTitle), checks
 }
 
 // prDetailLines renders the commit range of an expanded PR (from the base

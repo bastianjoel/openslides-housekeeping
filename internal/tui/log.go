@@ -197,16 +197,12 @@ func renderLogPane(log *activityLog, width, bodyLines, spinnerIdx int) string {
 	frame := spinnerFrames[spinnerIdx%len(spinnerFrames)]
 
 	inner := width - 6 // border + padding
-	title := " activity "
+	title := "activity"
 	if n := log.activeCount(); n > 0 {
-		title = fmt.Sprintf(" activity · %d in flight ", n)
-	}
-	fill := inner - lipgloss.Width(title)
-	if fill < 0 {
-		fill = 0
+		title = fmt.Sprintf("activity · %d in flight", n)
 	}
 	var b strings.Builder
-	b.WriteString(styleDim.Render("─" + strings.TrimSpace(title) + strings.Repeat("─", fill+1)))
+	b.WriteString(styleDim.Render(title))
 	b.WriteString("\n")
 
 	start := len(log.lines) - bodyLines

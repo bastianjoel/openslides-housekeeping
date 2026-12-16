@@ -370,14 +370,15 @@ func (t *featureTab) requestUpdate(branches []housekeeping.FeatureBranch) {
 	for _, b := range branches {
 		names = append(names, b.Key())
 	}
-	// A long list (update all behind) would overflow the dialog line; show
-	// how many plus the first few.
-	text := strings.Join(names, ", ")
-	if len(names) > 6 {
-		text = strings.Join(names[:6], ", ") +
-			fmt.Sprintf(", … (%d branches)", len(names))
+	confirm := fmt.Sprintf("Merge main into %s: fork PR, wait for the CI, then ask before pushing?",
+		strings.Join(names, ", "))
+	if len(names) > 1 {
+		// A list reads better as bullets than as a comma string, and
+		// cannot overflow the dialog the way a long joined line can.
+		confirm = strings.Join(bulletLines(
+			fmt.Sprintf("Merge main into %d branches: fork PR, wait for the CI, then ask before pushing?", len(names)),
+			names, 8), "\n")
 	}
-	confirm := fmt.Sprintf("Merge main into %s: fork PR, wait for the CI, then ask before pushing?", text)
 
 	t.running = true
 	t.runningWhat = names[0]
@@ -535,36 +536,25 @@ func (t *featureTab) View(width, height int) string {
 	}
 
 	// Results / logs.
-	if len(t.results) > 0 {
-		b.WriteString(styleHeaderCell.Render(" RESULTS") + "\n")
-		for _, r := range t.results {
-			var line string
-			switch {
-			case !r.OK:
-				line = styleErr.Render("✘ " + r.Message)
-				if r.Stage != "" {
-					line = styleErr.Render("["+r.Stage+"] ") + line
-				}
-			case r.PRURL != "":
-				line = styleOK.Render("✔ "+r.Message+" ") + styleDim.Render(r.PRURL)
-			default:
-				line = styleOK.Render("✔ " + r.Message)
-			}
-			b.WriteString("  " + styleDim.Render(cell(r.Repo, 24)) + " " + cell(r.Branch, 26) + " " + line + "\n")
+	if rows := featureResultRows(t.results); len(rows) > 0 {
+		for _, line := range renderResults(rows) {
+			b.WriteString(line + "\n")
 		}
-	} else if len(t.logs) > 0 {
-		b.WriteString(styleHeaderCell.Render(" LOG") + "\n")
-		room := height - strings.Count(b.String(), "\n") - 2
-		if room < 1 {
-			room = 1
-		}
-		if room > len(t.logs) {
-			room = len(t.logs)
-		}
-		for _, line := range t.logs[len(t.logs)-room:] {
-			b.WriteString(styleDim.Render("  "+line) + "\n")
+	} else {
+		for _, line := range renderLogTail(t.logs, height, strings.Count(b.String(), "\n")) {
+			b.WriteString(line + "\n")
 		}
 	}
 
 	return fitLines(b.String(), height)
+}
+
+// featureResultRows adapts the feature update results to the shared result
+// rows.
+func featureResultRows(results []housekeeping.FeatureUpdateResult) []resultRow {
+	rows := make([]resultRow, 0, len(results))
+	for _, r := range results {
+		rows = append(rows, resultRow{repo: r.Repo, target: r.Branch, ok: r.OK, stage: r.Stage, msg: r.Message, url: r.PRURL})
+	}
+	return rows
 }
