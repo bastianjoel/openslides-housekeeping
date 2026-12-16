@@ -33,6 +33,9 @@ type UI struct {
 	// Confirm asks the user for confirmation before running the command.
 	// cancel (may be nil) is invoked when the user declines.
 	Confirm func(text string, run tea.Cmd, cancel func())
+	// ConfirmPending reports whether a confirmation overlay is currently
+	// open, so a second confirmation can wait instead of clobbering it.
+	ConfirmPending func() bool
 	// OpenURL opens a URL in the browser (best effort).
 	OpenURL func(url string)
 }
@@ -107,7 +110,7 @@ func Run(_ context.Context, eng *housekeeping.Engine) error {
 	m := &Model{
 		ui:   ui,
 		st:   &rootState{},
-		tabs: []Tab{newPRsTab(ui), newAlignTab(ui), newSyncTab(ui)},
+		tabs: []Tab{newPRsTab(ui), newAlignTab(ui), newSyncTab(ui), newFeatureTab(ui)},
 	}
 
 	// Feed every GitHub API request into the activity log.
@@ -142,6 +145,7 @@ func Run(_ context.Context, eng *housekeeping.Engine) error {
 		m.st.confirmRun = run
 		m.st.confirmCancel = cancel
 	}
+	ui.ConfirmPending = func() bool { return m.st.confirmText != "" }
 	ui.OpenURL = openURL
 
 	if _, err := p.Run(); err != nil {
@@ -233,6 +237,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m.setActive(1)
 		case "3":
 			return m.setActive(2)
+		case "4":
+			return m.setActive(3)
 		case "tab":
 			return m.setActive((m.active + 1) % len(m.tabs))
 		case "shift+tab":
@@ -386,7 +392,7 @@ func (m Model) layout() string {
 	} else if m.st.help {
 		content = renderOverlay(m.width, contentHeight, content,
 			"Help — "+m.tabs[m.active].Name(),
-			m.tabs[m.active].Help()+"\n\nGlobal: 1/2/3 or tab: switch panes · v: activity log · ?: help · ctrl+c: quit\n\nany key closes this help")
+			m.tabs[m.active].Help()+"\n\nGlobal: 1-4 or tab: switch panes · v: activity log · ?: help · ctrl+c: quit\n\nany key closes this help")
 	}
 
 	return lipgloss.JoinVertical(lipgloss.Left, header, content, footer)

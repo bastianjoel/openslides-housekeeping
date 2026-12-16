@@ -333,7 +333,7 @@ func replaceRepoEntries(entries []housekeeping.PRWithChecks, repo string, fresh 
 }
 
 // prBaseGroupKey orders the base branch groups of the PR list like the
-// branch list of the alignment tab (main first).
+// branch list of the pins tab (main first).
 func prBaseGroupKey(e housekeeping.PRWithChecks) string {
 	return housekeeping.BranchSortKey(e.Info.BaseRef)
 }

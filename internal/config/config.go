@@ -53,8 +53,15 @@ type Config struct {
 	// MergeMethod is preferred: "squash", "rebase" or "merge".
 	MergeMethod string
 	// StaleAfter is how long a branch may live without new commits before
-	// the Alignment pane lists it under "stale".
+	// the Pins pane lists it under "stale".
 	StaleAfter time.Duration
+	// FeaturePrefix selects the feature branches of the main repo the
+	// Feature Update pane works on: branches with this prefix are listed
+	// and can be updated to the current main.
+	FeaturePrefix string
+	// FeatureWaitTimeout is how long a feature update waits for the CI of
+	// its merge PR before giving up (the merge commit is then not pushed).
+	FeatureWaitTimeout time.Duration
 	// CacheDir is the directory of the on-disk API response cache. Empty
 	// disables the cache.
 	CacheDir string
@@ -97,17 +104,19 @@ func Default() *Config {
 		// the openslides-go automation). Meta update PRs run it in
 		// openslides-go itself, where the generators read the meta
 		// submodule.
-		GoGenerateRepos: []string{"openslides-autoupdate-service"},
-		BotLogins:       []string{"openslides-automation[bot]", "openslides-automation"},
-		HeadPrefixes:    []string{"dep/update-go-meta-", "dep/update-go-", "dep/update-meta-"},
-		TitleHints:      []string{"Update openslides-go", "Update meta repository"},
-		RemoteScheme:    "ssh",
-		ForkPRs:         true,
-		MergeMethod:     "squash",
-		StaleAfter:      90 * 24 * time.Hour,
-		CacheDir:        DefaultCacheDir(),
-		CacheTTL:        15 * time.Minute,
-		Token:           os.Getenv("GITHUB_TOKEN"),
+		GoGenerateRepos:    []string{"openslides-autoupdate-service"},
+		BotLogins:          []string{"openslides-automation[bot]", "openslides-automation"},
+		HeadPrefixes:       []string{"dep/update-go-meta-", "dep/update-go-", "dep/update-meta-"},
+		TitleHints:         []string{"Update openslides-go", "Update meta repository"},
+		RemoteScheme:       "ssh",
+		ForkPRs:            true,
+		MergeMethod:        "squash",
+		StaleAfter:         90 * 24 * time.Hour,
+		FeaturePrefix:      "feature/",
+		FeatureWaitTimeout: time.Hour,
+		CacheDir:           DefaultCacheDir(),
+		CacheTTL:           15 * time.Minute,
+		Token:              os.Getenv("GITHUB_TOKEN"),
 	}
 }
 

@@ -58,6 +58,9 @@ func TestActivityLogActionFinishPicksNewest(t *testing.T) {
 	log := newActivityLog()
 	log.handleAction(logActionMsg{label: "sync main"})
 	log.handleAction(logActionMsg{label: "sync main"})
+	// elapsed = finish - start; on coarse clock ticks consecutive calls can
+	// land on the same tick, so give the clock a tick to move.
+	time.Sleep(2 * time.Millisecond)
 	log.handleAction(logActionMsg{label: "sync main", done: true, ok: true, note: "1/1 ok"})
 
 	if !log.lines[0].active {

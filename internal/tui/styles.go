@@ -91,7 +91,7 @@ func checksLabel(summary *ghserv.CheckSummary) string {
 }
 
 // pipelineLabel is the compact check label for tight rows, like the pin
-// lines of the alignment tab: the state icon plus the interesting count.
+// lines of the pins tab: the state icon plus the interesting count.
 func pipelineLabel(summary *ghserv.CheckSummary) string {
 	if summary == nil {
 		return styleDim.Render("–")

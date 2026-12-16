@@ -42,7 +42,7 @@ It ships both an interactive **TUI** (the default) and a **CLI**.
   (`dep/update-go-meta-<branch>`) instead of two separate PRs. Existing
   PRs are only reused when the head branch lives in your own
   fork; bot PRs from the upstream repo are never touched. From the TUI
-  alignment pane a single lagging repo (`o`) or every lagging repo of a
+  Pins pane a single lagging repo (`o`) or every lagging repo of a
   branch at once (`p`) can be updated. Like
   the upstream automation, meta update PRs run `go generate ./...` inside
   openslides-go (meta submodule checked out at the new pin first), and go
@@ -179,8 +179,8 @@ are kept for 30 days. Use `--no-cache` for a single run against fresh data.
 
 ## TUI
 
-Run `openslides-housekeeping` (no arguments). Three panes, switchable with
-`1`/`2`/`3`, `tab`/`shift+tab`:
+Run `openslides-housekeeping` (no arguments). Four panes, switchable with
+`1`/`2`/`3`/`4`, `tab`/`shift+tab`:
 
 - **PRs** — update PRs with check status.
   `j/k` select, `enter` expand or collapse the details — commit
@@ -191,7 +191,7 @@ Run `openslides-housekeeping` (no arguments). Three panes, switchable with
   marked; with confirmation, only when checks passed — blocked PRs are
   listed as skipped), `x` clears the marks, `o` open in
   browser, `r` refresh manually. The footer shows when the list was last updated.
-- **Alignment** — all configured branches with per-branch ✓/✗ status and a
+- **Pins** — all configured branches with per-branch ✓/✗ status and a
   detail report of every pin. Branches without commits for more than three
   months are listed under a `STALE` category. Navigation is two-level:
   `j/k` walks the branch list, `enter` opens the pin details of that
@@ -215,6 +215,15 @@ Run `openslides-housekeeping` (no arguments). Three panes, switchable with
   repo that lags on both pins), `x` executes (with confirmation), `i` edits a
   field, `v` toggles verbose logging (every git/go command and its output
   appears in the progress log — useful for long syncs).
+- **Feature Update** — all `feature/*` branches with their ahead/behind
+  state relative to `main`. `j/k` select, `x` updates the selected branch
+  and `u` all branches behind, each with confirmation: the tool merges
+  `main` into the branch server side on your fork, opens (or reuses) the
+  fork PR, waits for the CI of the merge commit, asks once more and only
+  then pushes the merge commit to the org feature branch (fast-forward
+  only — no force). Conflicts, red CI or a declined confirmation stop the
+  update before anything is written to the org repo. `r` refreshes the
+  list, `o` opens the PR of the last result, `v` toggles the log.
 - **SSH passphrases** — when a sync step needs to push over SSH and your
   key is passphrase-protected, the TUI shows a passphrase prompt inline
   (type it in, `enter` confirms, `esc` cancels). No agent required.

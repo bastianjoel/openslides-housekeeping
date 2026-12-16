@@ -102,7 +102,7 @@ type syncRunDoneMsg struct {
 	err     error
 }
 
-func (t *alignTab) Name() string { return "Alignment" }
+func (t *alignTab) Name() string { return "Pins" }
 
 func (t *alignTab) Help() string {
 	verbose := " · v: log(" + onOff(t.ui.Log.open) + ")"

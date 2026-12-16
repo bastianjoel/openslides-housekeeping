@@ -76,7 +76,7 @@ func (t *syncTab) Init() tea.Cmd { return nil }
 
 func (t *syncTab) OnEnter() tea.Cmd { return nil }
 
-// SetBranch prefills the branch field (used when switching from Alignment).
+// SetBranch prefills the branch field (used when switching from Pins).
 func (t *syncTab) SetBranch(branch string) {
 	if branch != "" {
 		t.branchInput = branch

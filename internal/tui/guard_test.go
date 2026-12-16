@@ -198,3 +198,76 @@ func TestAlignActionGuards(t *testing.T) {
 		t.Error("check-all armed branches while syncing")
 	}
 }
+
+func TestFeatureUpdateGuards(t *testing.T) {
+	stub := newUIStub()
+	tab := newFeatureTab(stub.ui)
+
+	// With no branches, x and u report instead of confirming.
+	_, _ = tab.Update(keyRune('x'))
+	_, _ = tab.Update(keyRune('u'))
+	if stub.confirmed != 0 {
+		t.Fatal("update confirmation opened without branches")
+	}
+	if len(stub.statuses) == 0 {
+		t.Error("no status reported for the empty branch list")
+	}
+
+	// With branches: the confirmation opens and running goes up immediately
+	// (so a second run cannot start while the dialog waits).
+	tab.branches = []housekeeping.FeatureBranch{
+		{Name: "feature/vote", Behind: 3},
+		{Name: "feature/other"},
+	}
+	_, _ = tab.Update(keyRune('x'))
+	if stub.confirmed != 1 {
+		t.Fatalf("confirmations = %d, want 1", stub.confirmed)
+	}
+	if !strings.Contains(stub.lastText, "feature/vote") {
+		t.Errorf("confirmation text = %q, want the selected branch", stub.lastText)
+	}
+	if !tab.running {
+		t.Error("running not set while the confirmation is open")
+	}
+
+	// While running, a second x/u is refused.
+	_, _ = tab.Update(keyRune('x'))
+	if stub.confirmed != 1 {
+		t.Fatal("second update confirmation opened while running")
+	}
+
+	// u updates only the branches that are behind: feature/other is up to
+	// date, so the confirmation names feature/vote alone.
+	stub.cancel()
+	if tab.running {
+		t.Error("running stuck after cancel")
+	}
+	_, _ = tab.Update(keyRune('u'))
+	if stub.confirmed != 2 {
+		t.Fatalf("confirmations = %d, want 2", stub.confirmed)
+	}
+	if !strings.Contains(stub.lastText, "feature/vote") || strings.Contains(stub.lastText, "feature/other") {
+		t.Errorf("confirmation text = %q, want only the behind branch", stub.lastText)
+	}
+	stub.cancel()
+}
+
+func TestFeatureTabViewRenders(t *testing.T) {
+	stub := newUIStub()
+	tab := newFeatureTab(stub.ui)
+	tab.branches = []housekeeping.FeatureBranch{
+		{Name: "feature/vote", Head: "2222222222222222222222222222222222222222", Behind: 3, Ahead: 1},
+		{Name: "feature/other", Head: "2222222222222222222222222222222222222222"},
+	}
+	tab.results = []housekeeping.FeatureUpdateResult{
+		{Branch: "feature/vote", OK: true, Message: "pushed", PRURL: "https://example.test/pr/1"},
+	}
+	tab.logs = []string{"hello", "world"}
+
+	out := tab.View(100, 30)
+	for _, want := range []string{"feature/vote", "3 behind", "pushed", "FEATURE BRANCHES"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("view misses %q:\n%s", want, out)
+		}
+	}
+}
