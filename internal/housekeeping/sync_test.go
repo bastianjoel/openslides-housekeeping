@@ -3,6 +3,9 @@ package housekeeping
 import (
 	"context"
 	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -131,5 +134,67 @@ func TestPlanSyncNotCombinedByDefault(t *testing.T) {
 		if item.Kind == PinGoMeta {
 			t.Errorf("combined item without Combined flag: %+v", item)
 		}
+	}
+}
+
+func TestUpdateMetaPinUsesMetaTargetInCombinedMode(t *testing.T) {
+	const (
+		goTarget   = "1111111111111111111111111111111111111111"
+		metaOld    = "2222222222222222222222222222222222222222"
+		metaTarget = "3333333333333333333333333333333333333333"
+	)
+
+	dir := t.TempDir()
+	run := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+		return string(out)
+	}
+	run("init", "-b", "main")
+	run("config", "user.name", "Test")
+	run("config", "user.email", "test@example.com")
+	if err := os.WriteFile(filepath.Join(dir, "README"), []byte("x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	run("add", "README")
+	run("update-index", "--add", "--cacheinfo", "160000,"+metaOld+",meta")
+	run("commit", "-m", "init")
+
+	eng := newTestEngine(t, func(w http.ResponseWriter, r *http.Request) {})
+	item := SyncItem{
+		Repo:        "openslides-client",
+		Kind:        PinGoMeta,
+		Target:      goTarget,
+		MetaCurrent: metaOld,
+		MetaTarget:  metaTarget,
+	}
+	if err := eng.updateMetaPin(context.Background(), dir, item, SyncOptions{}); err != nil {
+		t.Fatalf("updateMetaPin: %v", err)
+	}
+
+	got := run("ls-files", "-s", "meta")
+	if !strings.Contains(got, metaTarget) || strings.Contains(got, goTarget) {
+		t.Fatalf("meta gitlink = %q, want %s (must not write goTarget %s)", got, metaTarget, goTarget)
+	}
+}
+
+func TestFindOwnUpdatePRRequiresLoginForForks(t *testing.T) {
+	eng := newTestEngine(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/user" {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"message": "Bad credentials"}`))
+			return
+		}
+		t.Errorf("unexpected request %s %s (must not fall back to matching bot PRs)", r.Method, r.URL.Path)
+		w.WriteHeader(http.StatusNotFound)
+	})
+
+	if _, err := eng.findOwnUpdatePR(context.Background(), "openslides-client", "dep/update-go-main"); err == nil {
+		t.Fatal("expected error when UserLogin fails with ForkPRs enabled")
 	}
 }

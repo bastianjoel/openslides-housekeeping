@@ -841,3 +841,65 @@ func TestUpdateFeatureBranchCITimeout(t *testing.T) {
 		t.Errorf("res = %+v", res)
 	}
 }
+
+func TestUpdateFeatureBranchSameSHAAsMainIsUpToDate(t *testing.T) {
+	var writes []string
+	eng := newTestEngine(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			writes = append(writes, r.Method+" "+r.URL.Path)
+		}
+		switch {
+		case r.URL.Path == "/repos/OpenSlides/OpenSlides/branches":
+			writeJSON(w, `[
+			  {"name": "main", "commit": {"sha": "`+featMainSHA+`"}},
+			  {"name": "feature/fresh", "commit": {"sha": "`+featMainSHA+`"}}
+			]`)
+		case strings.Contains(r.URL.Path, "/compare/"):
+			writeJSON(w, `{"ahead_by": 0, "behind_by": 0}`)
+		default:
+			t.Errorf("unexpected path %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+
+	res, err := eng.UpdateFeatureBranch(context.Background(), "OpenSlides", "feature/fresh", FeatureUpdateOptions{})
+	if err != nil {
+		t.Fatalf("UpdateFeatureBranch: %v", err)
+	}
+	if !res.OK || !strings.Contains(res.Message, "already contains") {
+		t.Errorf("res = %+v, want already contains main", res)
+	}
+	if len(writes) != 0 {
+		t.Errorf("unexpected writes: %v", writes)
+	}
+}
+
+func TestCheckoutOursOrRemoveDeletedGeneratedFile(t *testing.T) {
+	f := newGitFixture(t, "OpenSlides")
+	work := f.clone(f.org, "delgen")
+	f.write(work, "gen.go", "// Code generated. DO NOT EDIT.\nv0\n")
+	f.commit(work, "base")
+
+	f.git(work, "checkout", "-b", "feature/del")
+	f.git(work, "rm", "gen.go")
+	f.commit(work, "feature deletes generated file")
+
+	f.git(work, "checkout", "main")
+	f.write(work, "gen.go", "// Code generated. DO NOT EDIT.\nv1\n")
+	f.commit(work, "main updates generated file")
+	f.push(work, "main", "feature/del")
+
+	eng := newTestEngine(t, flowHandler(t, flowHandlerOpts{
+		repo: "OpenSlides", mainSHA: featMainSHA, branchSHA: featBranchSH, behind: 1,
+	}))
+	// Verify mergeMainLocally succeeds without crashing on checkout --ours of a deleted generated file.
+	tmp := t.TempDir()
+	dir := filepath.Join(tmp, "OpenSlides")
+	sha, conflicts, err := eng.mergeMainLocally(context.Background(), "OpenSlides", "feature/del", dir, FeatureUpdateOptions{}, func(string, ...any) {})
+	if err != nil {
+		t.Fatalf("mergeMainLocally: %v", err)
+	}
+	if len(conflicts) != 0 || sha == "" {
+		t.Fatalf("sha=%q conflicts=%v", sha, conflicts)
+	}
+}

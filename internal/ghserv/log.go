@@ -26,11 +26,18 @@ type observedTransport struct {
 }
 
 func (t *observedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	base := t.base
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	if t.svc == nil {
+		return base.RoundTrip(req)
+	}
 	id := t.svc.nextRequestID.Add(1)
 	t.svc.observe(RequestEvent{ID: id, Start: true, Method: req.Method, URL: req.URL.String()})
 
 	start := time.Now()
-	resp, err := t.base.RoundTrip(req)
+	resp, err := base.RoundTrip(req)
 
 	done := RequestEvent{ID: id, Start: false, Elapsed: time.Since(start)}
 	if err != nil {

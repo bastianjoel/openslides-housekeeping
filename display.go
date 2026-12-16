@@ -44,10 +44,15 @@ func checksLabel(summary *ghserv.CheckSummary) string {
 // printSyncPlan renders a sync plan.
 func printSyncPlan(plan *housekeeping.SyncPlan) {
 	for _, item := range plan.Items {
-		line := fmt.Sprintf("  %-28s %-5s %s -> %s  [%s]",
-			item.Repo, string(item.Kind),
-			housekeeping.ShortSHA(item.Current), housekeeping.ShortSHA(item.Target),
-			item.Action)
+		targetInfo := fmt.Sprintf("%s -> %s",
+			housekeeping.ShortSHA(item.Current), housekeeping.ShortSHA(item.Target))
+		if item.Kind == housekeeping.PinGoMeta {
+			targetInfo = fmt.Sprintf("go %s -> %s, meta %s -> %s",
+				housekeeping.ShortSHA(item.Current), housekeeping.ShortSHA(item.Target),
+				housekeeping.ShortSHA(item.MetaCurrent), housekeeping.ShortSHA(item.MetaTarget))
+		}
+		line := fmt.Sprintf("  %-28s %-7s %s  [%s]",
+			item.Repo, string(item.Kind), targetInfo, item.Action)
 		if item.SkipReason != "" {
 			line += " (" + item.SkipReason + ")"
 		}

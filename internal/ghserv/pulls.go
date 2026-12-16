@@ -213,8 +213,12 @@ func (s *Service) CheckSummaryFor(ctx context.Context, repo, sha, branch string)
 	}
 
 	// The required contexts of the branch classify the checks. An
-	// unreadable protection degrades to "every check is required".
-	required, known := s.requiredStatusChecks(ctx, repo, branch)
+	// unreadable protection degrades to "every check is required", while
+	// context cancellation or rate-limit errors propagate immediately.
+	required, known, err := s.requiredStatusChecks(ctx, repo, branch)
+	if err != nil {
+		return nil, err
+	}
 
 	summary := &CheckSummary{Required: known}
 	for _, c := range checks {
@@ -281,30 +285,58 @@ func (s *Service) CheckSummaryFor(ctx context.Context, repo, sha, branch string)
 // branch protection to repository admins, so an unreadable protection
 // (404 for unprotected or hidden branches, 403) reports known=false and
 // callers conservatively treat every check as blocking. Results are cached
-// like the branch lists; transient errors degrade the same way but stay
-// uncached.
-func (s *Service) requiredStatusChecks(ctx context.Context, repo, branch string) ([]string, bool) {
+// using refCacheTTL unless ctx is FreshCtx; context cancellation and
+// rate-limit errors propagate while other transient errors degrade uncached.
+func (s *Service) requiredStatusChecks(ctx context.Context, repo, branch string) ([]string, bool, error) {
 	if branch == "" {
-		return nil, false
+		return nil, false, nil
 	}
 	key := "protection:" + s.cfg.Org + "/" + repo + "@" + branch
+	ttl := s.refCacheTTL()
 
-	s.mu.Lock()
-	c, ok := s.protectionCache[key]
-	s.mu.Unlock()
-	if ok && time.Since(c.at) < refTTL {
-		return c.info.Contexts, c.info.Known
-	}
-	if data, ok := s.cache.Get(key, refTTL); ok {
-		var info protectionInfo
-		if err := json.Unmarshal(data, &info); err == nil {
-			s.cacheProtection(key, info)
-			return info.Contexts, info.Known
+	if !isFresh(ctx) {
+		s.mu.Lock()
+		c, ok := s.protectionCache[key]
+		s.mu.Unlock()
+		if ok && time.Since(c.at) < ttl {
+			return c.info.Contexts, c.info.Known, nil
 		}
+		if data, ok := s.cache.Get(key, ttl); ok {
+			var info protectionInfo
+			if err := json.Unmarshal(data, &info); err == nil {
+				s.cacheProtection(key, info)
+				return info.Contexts, info.Known, nil
+			}
+		}
+		info, err := s.fetchProtection(ctx, repo, branch, key)
+		return info.Contexts, info.Known, err
 	}
 
+	snap, _ := snapshotOf(ctx)
+	g := s.gate(key)
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if info, ok := snap.protection(key); ok {
+		return info.Contexts, info.Known, nil
+	}
+	info, err := s.fetchProtection(ctx, repo, branch, key)
+	if err != nil {
+		return nil, false, err
+	}
+	snap.setProtection(key, info)
+	return info.Contexts, info.Known, nil
+}
+
+func (s *Service) fetchProtection(ctx context.Context, repo, branch, key string) (protectionInfo, error) {
 	prot, resp, err := s.client.Repositories.GetBranchProtection(ctx, s.cfg.Org, repo, branch)
 	if err != nil {
+		if ctx.Err() != nil {
+			return protectionInfo{}, ctx.Err()
+		}
+		var rateErr *github.RateLimitError
+		if errors.As(err, &rateErr) {
+			return protectionInfo{}, handleResponse(resp, err, fmt.Sprintf("get branch protection %s/%s@%s", s.cfg.Org, repo, branch))
+		}
 		var errResp *github.ErrorResponse
 		if errors.As(err, &errResp) && errResp.Response != nil &&
 			(errResp.Response.StatusCode == http.StatusNotFound || errResp.Response.StatusCode == http.StatusForbidden) {
@@ -312,9 +344,8 @@ func (s *Service) requiredStatusChecks(ctx context.Context, repo, branch string)
 			// answer so the PR sweeps do not hammer the endpoint.
 			s.cacheProtection(key, protectionInfo{})
 		}
-		return nil, false
+		return protectionInfo{}, nil
 	}
-	_ = resp
 
 	info := protectionInfo{Known: true}
 	if rsc := prot.GetRequiredStatusChecks(); rsc != nil {
@@ -331,7 +362,7 @@ func (s *Service) requiredStatusChecks(ctx context.Context, repo, branch string)
 		}
 	}
 	s.cacheProtection(key, info)
-	return info.Contexts, true
+	return info, nil
 }
 
 // cacheProtection stores one protection answer in both cache layers.

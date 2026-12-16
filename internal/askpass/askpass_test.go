@@ -5,7 +5,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestServeHelperRoundTrip(t *testing.T) {
@@ -127,4 +130,61 @@ func TestEnsureHelperScript(t *testing.T) {
 	if info.Mode().Perm()&0o111 == 0 {
 		t.Errorf("helper script is not executable: %v", info.Mode())
 	}
+}
+
+func TestServeSerializesPrompts(t *testing.T) {
+	dir, err := os.MkdirTemp("", "osh-ap-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	t.Setenv("XDG_CACHE_HOME", dir)
+
+	var active atomic.Int32
+	var overlap atomic.Bool
+	stop, err := Serve(func(prompt string) (string, error) {
+		if active.Add(1) > 1 {
+			overlap.Store(true)
+		}
+		time.Sleep(15 * time.Millisecond)
+		active.Add(-1)
+		return "ans:" + prompt, nil
+	})
+	if err != nil {
+		t.Fatalf("Serve: %v", err)
+	}
+	defer stop()
+
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func(n int) {
+			defer wg.Done()
+			p := string(rune('a' + n))
+			ans, err := Helper(p)
+			if err != nil {
+				t.Errorf("Helper(%q): %v", p, err)
+				return
+			}
+			if ans != "ans:"+p {
+				t.Errorf("Helper(%q) = %q, want ans:%s", p, ans, p)
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	if overlap.Load() {
+		t.Error("concurrent prompt handlers overlapped; expected serialization")
+	}
+
+	// Idempotent concurrent stop calls must not race or panic.
+	var stopWG sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		stopWG.Add(1)
+		go func() {
+			defer stopWG.Done()
+			stop()
+		}()
+	}
+	stopWG.Wait()
 }

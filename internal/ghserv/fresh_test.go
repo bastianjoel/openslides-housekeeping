@@ -37,6 +37,7 @@ func newCachedTestService(t *testing.T, dir string, handler http.HandlerFunc) *S
 		repoMethods:     map[string]mergeMethods{},
 		branchCache:     map[string]cachedBranches{},
 		protectionCache: map[string]cachedProtection{},
+		gates:           map[string]*gate{},
 	}
 }
 
@@ -208,5 +209,39 @@ func TestFreshSweepSharesConcurrentFetches(t *testing.T) {
 	}
 	if treeHits.Load() != 2 {
 		t.Errorf("branch tree fetched %d times after the new sweep, want 2", treeHits.Load())
+	}
+}
+
+func TestFreshCtxRefreshesProtectionCache(t *testing.T) {
+	var protHits atomic.Int32
+	s := newCachedTestService(t, t.TempDir(), func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.Contains(r.URL.Path, "/check-runs"):
+			_, _ = w.Write([]byte(`{"check_runs": [{"name": "ci", "status": "completed", "conclusion": "success"}]}`))
+		case strings.Contains(r.URL.Path, "/protection"):
+			protHits.Add(1)
+			_, _ = w.Write([]byte(`{"required_status_checks": {"contexts": ["ci"]}}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+
+	ctx := context.Background()
+	if _, err := s.CheckSummaryFor(ctx, "openslides-go", "sha1", "main"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CheckSummaryFor(ctx, "openslides-go", "sha1", "main"); err != nil {
+		t.Fatal(err)
+	}
+	if protHits.Load() != 1 {
+		t.Fatalf("cached protection hits = %d, want 1", protHits.Load())
+	}
+
+	if _, err := s.CheckSummaryFor(FreshCtx(ctx), "openslides-go", "sha1", "main"); err != nil {
+		t.Fatal(err)
+	}
+	if protHits.Load() != 2 {
+		t.Fatalf("FreshCtx did not refresh protection (hits = %d, want 2)", protHits.Load())
 	}
 }

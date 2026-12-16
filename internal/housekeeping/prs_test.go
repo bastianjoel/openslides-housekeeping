@@ -243,3 +243,36 @@ func TestCleanupMergedBranch(t *testing.T) {
 		})
 	}
 }
+
+func TestUpdatePRKindTitleFallback(t *testing.T) {
+	if got := updatePRKind("custom/meta-bump", "Update meta repository (main)"); got != PinMeta {
+		t.Errorf("meta title fallback = %q, want meta", got)
+	}
+	if got := updatePRKind("custom/both", "Update openslides-go and meta repository"); got != PinGoMeta {
+		t.Errorf("combined title fallback = %q, want go+meta", got)
+	}
+	if got := updatePRKind("dep/update-go-main", "whatever"); got != PinGo {
+		t.Errorf("go prefix = %q, want go", got)
+	}
+}
+
+func TestCollectUpdatePRsCancelledDoesNotOverwriteSnapshot(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	eng := newTestEngine(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case pr404(w, r):
+		case r.URL.Path == "/repos/OpenSlides/OpenSlides/pulls":
+			cancel()
+			writeJSON(w, `[]`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+
+	if _, err := CollectUpdatePRs(ctx, eng, nil); err == nil {
+		t.Fatal("expected cancellation error")
+	}
+	if cached, _ := LoadCachedPRs(eng); len(cached) != 0 {
+		t.Errorf("cancelled scan wrote snapshot: %+v", cached)
+	}
+}

@@ -2,6 +2,8 @@ package cache
 
 import (
 	"os"
+	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 )
@@ -60,6 +62,44 @@ func TestStoreClearAndStats(t *testing.T) {
 	}
 	if entries, _ := s.Stats(); entries != 0 {
 		t.Fatalf("after Clear: %d entries", entries)
+	}
+}
+
+func TestStoreConcurrentPutSameKey(t *testing.T) {
+	dir := t.TempDir()
+	s := New(dir, true)
+
+	const workers = 16
+	const iters = 20
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < iters; i++ {
+				s.Put("shared/key", []byte("0123456789abcdef"))
+				if got, ok := s.Get("shared/key", time.Hour); ok && string(got) != "0123456789abcdef" {
+					t.Errorf("corrupted value read: %q", got)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+func TestStoreStatsIgnoresTmpFiles(t *testing.T) {
+	dir := t.TempDir()
+	s := New(dir, true)
+	s.Put("a", []byte("1234"))
+
+	// Simulate an orphaned temp file created by an interrupted Put.
+	p := s.path("a")
+	if err := os.WriteFile(filepath.Join(filepath.Dir(p), "orphan.tmp"), []byte("junk"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	entries, bytes := s.Stats()
+	if entries != 1 || bytes != 4 {
+		t.Fatalf("Stats = %d entries, %d bytes; want 1, 4 (ignoring .tmp)", entries, bytes)
 	}
 }
 

@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/OpenSlides/openslides-housekeeping/internal/askpass"
 	"github.com/OpenSlides/openslides-housekeeping/internal/ghserv"
@@ -148,7 +149,6 @@ func (e *Engine) PlanSync(ctx context.Context, req SyncRequest, report *BranchRe
 				HeadBranch:  headBranchFor(PinGoMeta, req.Branch),
 				Action:      ActionCreatePR,
 			}
-			e.fillSkipAndUpdate(ctx, &item)
 			plan.Items = append(plan.Items, item)
 			combined[goPin.Service] = true
 		}
@@ -180,9 +180,21 @@ func (e *Engine) PlanSync(ctx context.Context, req SyncRequest, report *BranchRe
 			HeadBranch: headBranchFor(kind, req.Branch),
 			Action:     ActionCreatePR,
 		}
-		e.fillSkipAndUpdate(ctx, &item)
 		plan.Items = append(plan.Items, item)
 	}
+
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 6)
+	for i := range plan.Items {
+		wg.Add(1)
+		go func(item *SyncItem) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			e.fillSkipAndUpdate(ctx, item)
+		}(&plan.Items[i])
+	}
+	wg.Wait()
 
 	return plan, nil
 }
@@ -229,11 +241,14 @@ func findMetaPin(pins []Pin, service string) *Pin {
 func (e *Engine) findOwnUpdatePR(ctx context.Context, repo, headBranch string) (*ghserv.PRInfo, error) {
 	headOwner := ""
 	if e.cfg.ForkPRs {
-		if login, err := e.gh.UserLogin(ctx); err == nil {
-			headOwner = login
+		login, err := e.gh.UserLogin(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("resolve fork owner: %w", err)
 		}
-		// Without a resolved login the lookup degrades to any-owner
-		// matching; PR creation will fail later with a clear auth error.
+		if login == "" {
+			return nil, fmt.Errorf("fork based PRs require an authenticated user")
+		}
+		headOwner = login
 	}
 	return e.gh.FindOpenPRByHead(ctx, repo, headBranch, headOwner)
 }
@@ -505,6 +520,11 @@ func (e *Engine) updateGoPin(ctx context.Context, dir string, item SyncItem, opt
 }
 
 func (e *Engine) updateMetaPin(ctx context.Context, dir string, item SyncItem, opts SyncOptions) error {
+	target := item.Target
+	if item.Kind == PinGoMeta {
+		target = item.MetaTarget
+	}
+
 	// The meta submodule is not checked out (shallow clone without
 	// submodules); update the gitlink directly in the index.
 	out, err := runGit(ctx, dir, opts, "ls-files", "-s", e.cfg.MetaSubmodulePath)
@@ -515,7 +535,7 @@ func (e *Engine) updateMetaPin(ctx context.Context, dir string, item SyncItem, o
 		return fmt.Errorf("%s has no %s submodule gitlink", item.Repo, e.cfg.MetaSubmodulePath)
 	}
 	if _, err := runGit(ctx, dir, opts, "update-index", "--cacheinfo",
-		fmt.Sprintf("160000,%s,%s", item.Target, e.cfg.MetaSubmodulePath)); err != nil {
+		fmt.Sprintf("160000,%s,%s", target, e.cfg.MetaSubmodulePath)); err != nil {
 		return err
 	}
 
@@ -524,7 +544,7 @@ func (e *Engine) updateMetaPin(ctx context.Context, dir string, item SyncItem, o
 	// the meta automation does via its setup action. Combined go+meta
 	// items in a go generate repo regenerate once as well.
 	if item.Repo == e.cfg.GoRepo || (item.Kind == PinGoMeta && slices.Contains(e.cfg.GoGenerateRepos, item.Repo)) {
-		opts.logf("  checking out %s submodule at %s", e.cfg.MetaSubmodulePath, ShortSHA(item.Target))
+		opts.logf("  checking out %s submodule at %s", e.cfg.MetaSubmodulePath, ShortSHA(target))
 		if _, err := runGit(ctx, dir, opts, "submodule", "update", "--init", "--depth", "1",
 			e.cfg.MetaSubmodulePath); err != nil {
 			return fmt.Errorf("checkout %s submodule: %w", e.cfg.MetaSubmodulePath, err)

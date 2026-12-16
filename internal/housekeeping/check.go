@@ -109,19 +109,39 @@ func (e *Engine) Branches(ctx context.Context) ([]string, error) {
 	}
 
 	selected := map[string]bool{}
+	var (
+		mu      sync.Mutex
+		mainErr error
+		wg      sync.WaitGroup
+		sem     = make(chan struct{}, 6)
+	)
 	for _, repo := range repos {
-		all, err := e.gh.Branches(ctx, repo)
-		if err != nil {
-			if repo == e.cfg.MainRepo {
-				return nil, err
+		wg.Add(1)
+		go func(repo string) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			all, err := e.gh.Branches(ctx, repo)
+			if err != nil {
+				if repo == e.cfg.MainRepo {
+					mu.Lock()
+					mainErr = err
+					mu.Unlock()
+				}
+				return // a service repo we cannot inspect must not break the list
 			}
-			continue // a service repo we cannot inspect must not break the list
-		}
-		for _, b := range all {
-			if e.cfg.IsBranchSelected(b) {
-				selected[b] = true
+			mu.Lock()
+			for _, b := range all {
+				if e.cfg.IsBranchSelected(b) {
+					selected[b] = true
+				}
 			}
-		}
+			mu.Unlock()
+		}(repo)
+	}
+	wg.Wait()
+	if mainErr != nil {
+		return nil, mainErr
 	}
 
 	var names []string
@@ -140,9 +160,12 @@ func (e *Engine) Branches(ctx context.Context) ([]string, error) {
 func (e *Engine) BranchLastCommit(ctx context.Context, branch string) (time.Time, string, error) {
 	repos := []string{e.cfg.MainRepo}
 	if subs, err := e.gh.Submodules(ctx, e.cfg.MainRepo, "main"); err == nil {
+		subRepos := make([]string, 0, len(subs))
 		for path := range subs {
-			repos = append(repos, repoNameFromPath(path))
+			subRepos = append(subRepos, repoNameFromPath(path))
 		}
+		sort.Strings(subRepos)
+		repos = append(repos, subRepos...)
 	}
 	for _, repo := range repos {
 		sha, err := e.gh.BranchHead(ctx, repo, branch)
@@ -629,14 +652,17 @@ func allPinsEqual(pins []Pin) bool {
 	return true
 }
 
-// groupPins groups pins by SHA (prefix aware) and returns the groups with
-// more than one member or all groups if they diverge.
+// groupPins groups pins by SHA (prefix aware), retaining the longest SHA
+// representation seen in each group.
 func groupPins(pins []Pin) []pinGroup {
 	var groups []pinGroup
 	for _, p := range pins {
 		merged := false
 		for i := range groups {
 			if SHAEquals(groups[i].sha, p.SHA) {
+				if len(p.SHA) > len(groups[i].sha) {
+					groups[i].sha = p.SHA
+				}
 				groups[i].services = append(groups[i].services, p.Service)
 				merged = true
 				break

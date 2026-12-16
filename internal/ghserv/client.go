@@ -4,6 +4,8 @@ package ghserv
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/http"
@@ -98,6 +100,7 @@ func New(ctx context.Context, cfg *config.Config) (*Service, error) {
 		repoMethods:     map[string]mergeMethods{},
 		branchCache:     map[string]cachedBranches{},
 		protectionCache: map[string]cachedProtection{},
+		gates:           map[string]*gate{},
 	}
 	return obs.svc, nil
 }
@@ -114,6 +117,7 @@ func NewWithClient(cfg *config.Config, client *github.Client) *Service {
 		repoMethods:     map[string]mergeMethods{},
 		branchCache:     map[string]cachedBranches{},
 		protectionCache: map[string]cachedProtection{},
+		gates:           map[string]*gate{},
 	}
 }
 
@@ -126,7 +130,9 @@ func (s *Service) Authenticated() bool {
 }
 
 // UserLogin returns the login of the authenticated user (cached). Fork
-// based update PRs need it to find and create the user's forks.
+// based update PRs need it to find and create the user's forks. Disk cache
+// entries are keyed by a fingerprint of the token so switching tokens never
+// serves a stale login.
 func (s *Service) UserLogin(ctx context.Context) (string, error) {
 	s.mu.Lock()
 	cached := s.userLogin
@@ -134,12 +140,16 @@ func (s *Service) UserLogin(ctx context.Context) (string, error) {
 	if cached != "" {
 		return cached, nil
 	}
-	key := "user:login"
-	if data, ok := s.cache.Get(key, contentTTL); ok && len(data) > 0 {
-		s.mu.Lock()
-		s.userLogin = string(data)
-		s.mu.Unlock()
-		return s.userLogin, nil
+	key := ""
+	if s.token != "" {
+		key = s.userCacheKey()
+		if data, ok := s.cache.Get(key, contentTTL); ok && len(data) > 0 {
+			login := string(data)
+			s.mu.Lock()
+			s.userLogin = login
+			s.mu.Unlock()
+			return login, nil
+		}
 	}
 	user, resp, err := s.client.Users.Get(ctx, "")
 	if err != nil {
@@ -149,10 +159,15 @@ func (s *Service) UserLogin(ctx context.Context) (string, error) {
 	s.mu.Lock()
 	s.userLogin = login
 	s.mu.Unlock()
-	if login != "" {
+	if login != "" && key != "" {
 		s.cache.Put(key, []byte(login))
 	}
 	return login, nil
+}
+
+func (s *Service) userCacheKey() string {
+	sum := sha256.Sum256([]byte(s.token))
+	return "user:login:" + hex.EncodeToString(sum[:8])
 }
 
 // Cfg returns the configuration.

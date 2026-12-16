@@ -48,10 +48,11 @@ type freshKey struct{}
 // the API again, so an explicit recheck always sees the current state.
 type snapshot struct {
 	// mu guards the maps: a sweep fetches different keys in parallel.
-	mu       sync.Mutex
-	branches map[string][]branchRef
-	trees    map[string][]TreeEntry
-	files    map[string][]byte
+	mu          sync.Mutex
+	branches    map[string][]branchRef
+	trees       map[string][]TreeEntry
+	files       map[string][]byte
+	protections map[string]protectionInfo
 }
 
 func (sn *snapshot) branch(key string) ([]branchRef, bool) {
@@ -93,6 +94,19 @@ func (sn *snapshot) setFile(key string, data []byte) {
 	sn.mu.Unlock()
 }
 
+func (sn *snapshot) protection(key string) (protectionInfo, bool) {
+	sn.mu.Lock()
+	defer sn.mu.Unlock()
+	info, ok := sn.protections[key]
+	return info, ok
+}
+
+func (sn *snapshot) setProtection(key string, info protectionInfo) {
+	sn.mu.Lock()
+	sn.protections[key] = info
+	sn.mu.Unlock()
+}
+
 // FreshCtx returns a context that bypasses the mutable caches: branch
 // lists, trees and files at branch refs, and repo settings are read from
 // the API even when the disk cache holds a recent entry. Explicit user
@@ -106,9 +120,10 @@ func FreshCtx(ctx context.Context) context.Context {
 		return ctx
 	}
 	return context.WithValue(ctx, freshKey{}, &snapshot{
-		branches: map[string][]branchRef{},
-		trees:    map[string][]TreeEntry{},
-		files:    map[string][]byte{},
+		branches:    map[string][]branchRef{},
+		trees:       map[string][]TreeEntry{},
+		files:       map[string][]byte{},
+		protections: map[string]protectionInfo{},
 	})
 }
 
@@ -146,11 +161,11 @@ func (s *Service) gate(key string) *gate {
 }
 
 // ttlForRef returns the cache lifetime for content at the given ref.
-func ttlForRef(ref string) time.Duration {
+func (s *Service) ttlForRef(ref string) time.Duration {
 	if fullSHARef.MatchString(ref) {
 		return contentTTL
 	}
-	return refTTL
+	return s.refCacheTTL()
 }
 
 // Branches returns all branch names of a repo.
@@ -181,7 +196,10 @@ func (s *Service) HasBranch(ctx context.Context, repo, branch string) (bool, err
 // DeleteBranch deletes a branch. A branch that is already gone is not an
 // error: the goal state (no branch) is reached either way.
 func (s *Service) DeleteBranch(ctx context.Context, owner, repo, branch string) error {
-	_, err := s.client.Git.DeleteRef(ctx, owner, repo, "refs/heads/"+branch)
+	if branch == "" {
+		return fmt.Errorf("delete branch %s/%s: empty branch name", owner, repo)
+	}
+	resp, err := s.client.Git.DeleteRef(ctx, owner, repo, "refs/heads/"+branch)
 	if err == nil {
 		return nil
 	}
@@ -190,7 +208,7 @@ func (s *Service) DeleteBranch(ctx context.Context, owner, repo, branch string) 
 		errResp.Response.StatusCode == http.StatusNotFound {
 		return nil
 	}
-	return handleResponse(nil, err, fmt.Sprintf("delete branch %s/%s@%s", owner, repo, branch))
+	return handleResponse(resp, err, fmt.Sprintf("delete branch %s/%s@%s", owner, repo, branch))
 }
 
 // BranchHead returns the commit SHA a branch points to.
@@ -267,15 +285,16 @@ func (s *Service) fetchBranchRefs(ctx context.Context, repo string) ([]branchRef
 // cachedBranchRefs returns the branch refs of a repo from the in-process or
 // on-disk cache, refreshing the in-process mirror on a disk hit.
 func (s *Service) cachedBranchRefs(repo string) ([]branchRef, bool) {
+	ttl := s.refCacheTTL()
 	s.mu.Lock()
 	c, ok := s.branchCache[repo]
 	s.mu.Unlock()
-	if ok && time.Since(c.at) < refTTL {
+	if ok && time.Since(c.at) < ttl {
 		return c.refs, true
 	}
 
 	key := "branches:" + s.cfg.Org + "/" + repo
-	if data, ok := s.cache.Get(key, s.refCacheTTL()); ok {
+	if data, ok := s.cache.Get(key, ttl); ok {
 		var refs []branchRef
 		if err := json.Unmarshal(data, &refs); err == nil {
 			s.cacheBranches(repo, refs)
@@ -330,6 +349,8 @@ func (s *Service) EnsureFork(ctx context.Context, repo string, note func(format 
 
 	// GitHub forks asynchronously; wait until the fork shows up.
 	deadline := time.Now().Add(2 * time.Minute)
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
 	for {
 		_, resp, err := s.client.Repositories.Get(ctx, login, repo)
 		if err == nil {
@@ -349,7 +370,7 @@ func (s *Service) EnsureFork(ctx context.Context, repo string, note func(format 
 		select {
 		case <-ctx.Done():
 			return "", ctx.Err()
-		case <-time.After(2 * time.Second):
+		case <-ticker.C:
 		}
 	}
 }
@@ -375,7 +396,7 @@ type TreeEntry struct {
 func (s *Service) Tree(ctx context.Context, repo, ref string) ([]TreeEntry, error) {
 	key := "tree:" + s.cfg.Org + "/" + repo + "@" + ref
 	if !isFresh(ctx) || fullSHARef.MatchString(ref) {
-		if data, ok := s.cache.Get(key, ttlForRef(ref)); ok {
+		if data, ok := s.cache.Get(key, s.ttlForRef(ref)); ok {
 			var payload treeCachePayload
 			if err := json.Unmarshal(data, &payload); err == nil {
 				if payload.Truncated {
@@ -449,7 +470,7 @@ func (s *Service) Submodules(ctx context.Context, repo, ref string) (map[string]
 func (s *Service) FileAt(ctx context.Context, repo, ref, path string) ([]byte, error) {
 	key := "file:" + s.cfg.Org + "/" + repo + "@" + ref + ":" + path
 	if !isFresh(ctx) || fullSHARef.MatchString(ref) {
-		if data, ok := s.cache.Get(key, ttlForRef(ref)); ok {
+		if data, ok := s.cache.Get(key, s.ttlForRef(ref)); ok {
 			return data, nil
 		}
 		return s.fetchFile(ctx, repo, ref, path, key)

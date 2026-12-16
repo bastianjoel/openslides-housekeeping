@@ -2,6 +2,7 @@ package housekeeping
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -106,20 +107,40 @@ func (e *Engine) FeatureBranches(ctx context.Context) ([]FeatureBranch, error) {
 	}
 
 	type candidate struct{ repo, name string }
-	var candidates []candidate
+	var (
+		candMu     sync.Mutex
+		mainErr    error
+		candidates []candidate
+		candWG     sync.WaitGroup
+		candSem    = make(chan struct{}, 6)
+	)
 	for _, repo := range repos {
-		all, err := e.gh.Branches(ctx, repo)
-		if err != nil {
-			if repo == e.cfg.MainRepo {
-				return nil, err
+		candWG.Add(1)
+		go func(repo string) {
+			defer candWG.Done()
+			candSem <- struct{}{}
+			defer func() { <-candSem }()
+			all, err := e.gh.Branches(ctx, repo)
+			if err != nil {
+				if repo == e.cfg.MainRepo {
+					candMu.Lock()
+					mainErr = err
+					candMu.Unlock()
+				}
+				return // a service repo we cannot inspect must not break the list
 			}
-			continue // a service repo we cannot inspect must not break the list
-		}
-		for _, name := range all {
-			if strings.HasPrefix(name, e.cfg.FeaturePrefix) {
-				candidates = append(candidates, candidate{repo: repo, name: name})
+			candMu.Lock()
+			for _, name := range all {
+				if strings.HasPrefix(name, e.cfg.FeaturePrefix) {
+					candidates = append(candidates, candidate{repo: repo, name: name})
+				}
 			}
-		}
+			candMu.Unlock()
+		}(repo)
+	}
+	candWG.Wait()
+	if mainErr != nil {
+		return nil, mainErr
 	}
 
 	// The compares are the expensive part (one API call each, up to a few
@@ -146,6 +167,9 @@ func (e *Engine) FeatureBranches(ctx context.Context) ([]FeatureBranch, error) {
 			}
 			ahead, behind, err := e.gh.CompareBranches(ctx, c.repo, mainBranch, c.name)
 			if err != nil {
+				if errors.Is(err, ghserv.ErrNotFound) {
+					return
+				}
 				fail(fmt.Errorf("compare %s with %s in %s: %w", c.name, mainBranch, c.repo, err))
 				return
 			}
@@ -153,6 +177,9 @@ func (e *Engine) FeatureBranches(ctx context.Context) ([]FeatureBranch, error) {
 			// API call per branch.
 			sha, err := e.gh.BranchHead(ctx, c.repo, c.name)
 			if err != nil {
+				if errors.Is(err, ghserv.ErrNotFound) {
+					return
+				}
 				fail(err)
 				return
 			}
@@ -230,7 +257,7 @@ func (e *Engine) UpdateFeatureBranch(ctx context.Context, repo, branch string, o
 	if err != nil {
 		return res, fmt.Errorf("compare %s with %s: %w", branch, mainBranch, err)
 	}
-	if behind == 0 && branchSHA != mainSHA {
+	if behind == 0 {
 		res.OK = true
 		res.Message = "already contains " + mainBranch
 		logf("%s already contains %s (%s), nothing to do", branch, mainBranch, ShortSHA(mainSHA))
@@ -426,7 +453,7 @@ func (e *Engine) mergeMainLocally(ctx context.Context, repo, branch, dir string,
 	}
 	for _, p := range generated {
 		logf("  %s: keeping the feature-side generated file", p)
-		if _, err := runGit(ctx, dir, sOpts, "checkout", "--ours", "--", p); err != nil {
+		if err := checkoutOursOrRemove(ctx, dir, sOpts, p); err != nil {
 			return "", nil, err
 		}
 	}
@@ -460,10 +487,21 @@ type unmergedPath struct {
 	gitlink bool // mode 160000: a submodule pin
 }
 
+// checkoutOursOrRemove keeps the feature-side version of a conflicted path,
+// or removes it if the feature branch deleted the file (modify/delete conflict).
+func checkoutOursOrRemove(ctx context.Context, dir string, opts SyncOptions, path string) error {
+	if _, err := runGit(ctx, dir, opts, "cat-file", "-e", ":2:"+path); err == nil {
+		_, err = runGit(ctx, dir, opts, "checkout", "--ours", "--", path)
+		return err
+	}
+	_, err := runGit(ctx, dir, opts, "rm", "-f", "--", path)
+	return err
+}
+
 // unmergedPaths lists the paths of an in-progress conflicted merge, with
 // whether the path is a submodule gitlink.
 func unmergedPaths(ctx context.Context, dir string, opts SyncOptions) ([]unmergedPath, error) {
-	out, err := runGit(ctx, dir, opts, "ls-files", "-u")
+	out, err := runGit(ctx, dir, opts, "-c", "core.quotePath=false", "ls-files", "-u")
 	if err != nil {
 		return nil, err
 	}

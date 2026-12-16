@@ -2,6 +2,7 @@ package ghserv
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -187,5 +188,26 @@ func TestCheckSummaryRequiredChecks(t *testing.T) {
 				t.Errorf("RequiredPending = %d, want %d", summary.RequiredPending, c.wantPend)
 			}
 		})
+	}
+}
+
+func TestCheckSummaryPropagatesContextCancelFromProtection(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	s := newTestService(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.Contains(r.URL.Path, "/check-runs"):
+			_, _ = w.Write([]byte(`{"check_runs": [{"name": "test", "status": "completed", "conclusion": "success"}]}`))
+		case strings.Contains(r.URL.Path, "/protection"):
+			cancel()
+			w.WriteHeader(http.StatusInternalServerError)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+
+	_, err := s.CheckSummaryFor(ctx, "openslides-go", "sha", "main")
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("CheckSummaryFor err = %v, want context.Canceled", err)
 	}
 }

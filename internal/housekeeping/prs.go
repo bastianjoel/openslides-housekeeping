@@ -55,22 +55,41 @@ func collectUpdatePRs(ctx context.Context, eng *Engine, extraRepos []string, emi
 	}
 
 	cfg := eng.GitHub().Cfg()
-	var all []PRWithChecks
-	var errs []error
+	var (
+		mu   sync.Mutex
+		all  []PRWithChecks
+		errs []error
+		wg   sync.WaitGroup
+		sem  = make(chan struct{}, 4)
+	)
 	for _, repo := range repos {
-		entries, err := scanRepoPRs(ctx, eng, cfg, repo)
-		if err != nil {
-			errs = append(errs, fmt.Errorf("list %s: %w", repo, err))
-			entries = nil
-		}
-		if emit != nil {
-			emit(PRBatch{Repo: repo, Entries: entries, Err: err})
-		}
-		all = append(all, entries...)
+		wg.Add(1)
+		go func(repo string) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			entries, err := scanRepoPRs(ctx, eng, cfg, repo)
+			if err != nil {
+				entries = nil
+			}
+			mu.Lock()
+			if err != nil {
+				errs = append(errs, fmt.Errorf("list %s: %w", repo, err))
+			}
+			if emit != nil {
+				emit(PRBatch{Repo: repo, Entries: entries, Err: err})
+			}
+			all = append(all, entries...)
+			mu.Unlock()
+		}(repo)
 	}
+	wg.Wait()
 	sortPRsWithChecks(all)
 	if len(errs) > 0 {
 		return all, errors.Join(errs...)
+	}
+	if ctx.Err() != nil {
+		return all, ctx.Err()
 	}
 	savePRSnapshot(eng, all)
 	return all, nil
@@ -218,47 +237,55 @@ func OpenUpdatePRsByBranch(ctx context.Context, eng *Engine, extraRepos []string
 
 	cfg := eng.GitHub().Cfg()
 	index := map[string][]OpenUpdatePR{}
-	var errs []error
+	var (
+		mu   sync.Mutex
+		errs []error
+		wg   sync.WaitGroup
+		sem  = make(chan struct{}, 4)
+	)
 	for _, repo := range repos {
-		prs, err := eng.GitHub().OpenPRs(ctx, repo)
-		if err != nil {
-			errs = append(errs, fmt.Errorf("list %s: %w", repo, err))
-			continue
-		}
-		for _, pr := range prs {
-			if pr.Draft || !cfg.IsUpdatePR(pr.Author, pr.HeadRef, pr.Title) {
-				continue
+		wg.Add(1)
+		go func(repo string) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			prs, err := eng.GitHub().OpenPRs(ctx, repo)
+			if err != nil {
+				mu.Lock()
+				errs = append(errs, fmt.Errorf("list %s: %w", repo, err))
+				mu.Unlock()
+				return
 			}
-			kind := PinGo
-			switch {
-			case strings.HasPrefix(pr.HeadRef, "dep/update-go-meta-"):
-				kind = PinGoMeta
-			case strings.HasPrefix(pr.HeadRef, "dep/update-meta-"):
-				kind = PinMeta
+			mu.Lock()
+			for _, pr := range prs {
+				if pr.Draft || !cfg.IsUpdatePR(pr.Author, pr.HeadRef, pr.Title) {
+					continue
+				}
+				index[pr.BaseRef] = append(index[pr.BaseRef], OpenUpdatePR{
+					Repo:      repo,
+					Number:    pr.Number,
+					Kind:      updatePRKind(pr.HeadRef, pr.Title),
+					URL:       pr.URL,
+					HeadOwner: pr.HeadOwner,
+					HeadSHA:   pr.HeadSHA,
+				})
 			}
-			index[pr.BaseRef] = append(index[pr.BaseRef], OpenUpdatePR{
-				Repo:      repo,
-				Number:    pr.Number,
-				Kind:      kind,
-				URL:       pr.URL,
-				HeadOwner: pr.HeadOwner,
-				HeadSHA:   pr.HeadSHA,
-			})
-		}
+			mu.Unlock()
+		}(repo)
 	}
+	wg.Wait()
 
 	// Fetch the pipeline state of every PR in flight so callers can tell
 	// whether the fix is green. Per-PR failures stay silent: the entry
 	// simply keeps no check state.
-	var wg sync.WaitGroup
-	sem := make(chan struct{}, 6)
+	checkSem := make(chan struct{}, 6)
 	for baseRef, prs := range index {
 		for i := range prs {
 			wg.Add(1)
 			go func(pr *OpenUpdatePR, baseRef string) {
 				defer wg.Done()
-				sem <- struct{}{}
-				defer func() { <-sem }()
+				checkSem <- struct{}{}
+				defer func() { <-checkSem }()
 				summary, err := eng.GitHub().CheckSummaryFor(ctx, pr.Repo, pr.HeadSHA, baseRef)
 				if err == nil {
 					pr.Checks = summary
@@ -272,6 +299,28 @@ func OpenUpdatePRsByBranch(ctx context.Context, eng *Engine, extraRepos []string
 		return index, errors.Join(errs...)
 	}
 	return index, nil
+}
+
+func updatePRKind(headRef, title string) PinKind {
+	switch {
+	case strings.HasPrefix(headRef, "dep/update-go-meta-"):
+		return PinGoMeta
+	case strings.HasPrefix(headRef, "dep/update-meta-"):
+		return PinMeta
+	case strings.HasPrefix(headRef, "dep/update-go-"):
+		return PinGo
+	}
+	low := strings.ToLower(title)
+	hasGo := strings.Contains(low, "openslides-go")
+	hasMeta := strings.Contains(low, "meta")
+	switch {
+	case hasGo && hasMeta:
+		return PinGoMeta
+	case hasMeta:
+		return PinMeta
+	default:
+		return PinGo
+	}
 }
 
 func appendUnique(list []string, item string) []string {

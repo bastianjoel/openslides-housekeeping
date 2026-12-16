@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -60,20 +61,34 @@ func (s *Store) Get(key string, ttl time.Duration) ([]byte, bool) {
 }
 
 // Put stores value for key. Cache errors are ignored: the cache is strictly
-// best effort.
+// best effort. Writes use a unique temp file + rename so concurrent writes to
+// the same key never corrupt the entry.
 func (s *Store) Put(key string, value []byte) {
 	if !s.enabled {
 		return
 	}
 	p := s.path(key)
-	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+	dir := filepath.Dir(p)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return
 	}
-	tmp := p + ".tmp"
-	if err := os.WriteFile(tmp, value, 0o644); err != nil {
+	f, err := os.CreateTemp(dir, "*.tmp")
+	if err != nil {
 		return
 	}
-	_ = os.Rename(tmp, p)
+	tmp := f.Name()
+	if _, err := f.Write(value); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return
+	}
+	if err := os.Rename(tmp, p); err != nil {
+		_ = os.Remove(tmp)
+	}
 }
 
 // Clear removes every cached entry.
@@ -93,7 +108,7 @@ func (s *Store) Stats() (entries int, bytes int64) {
 		if err != nil {
 			return nil
 		}
-		if d.IsDir() || d.Name() == ".tmp" {
+		if d.IsDir() || strings.HasSuffix(d.Name(), ".tmp") {
 			return nil
 		}
 		if info, err := d.Info(); err == nil {

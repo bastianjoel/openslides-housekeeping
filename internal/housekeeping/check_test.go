@@ -410,3 +410,51 @@ func TestReportFreshCtxSeesMergedUpdate(t *testing.T) {
 		t.Errorf("cli branch list fetched %d times after refresh, want 2", cliBranchHits)
 	}
 }
+
+func TestGroupPinsPrefersFullSHA(t *testing.T) {
+	full := "abcdef1234567890abcdef1234567890abcdef12"
+	short := full[:12]
+	groups := groupPins([]Pin{
+		{Service: "svc-a", SHA: short},
+		{Service: "svc-b", SHA: full},
+	})
+	if len(groups) != 1 {
+		t.Fatalf("got %d groups, want 1", len(groups))
+	}
+	if groups[0].sha != full {
+		t.Errorf("group sha = %q, want full %q", groups[0].sha, full)
+	}
+}
+
+func TestBranchLastCommitDeterministicOrder(t *testing.T) {
+	eng := newTestEngine(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/OpenSlides/OpenSlides/git/trees/main":
+			writeJSON(w, `{"truncated": false, "tree": [
+				{"path": "openslides-vote-service", "type": "commit", "sha": "`+testGoHead+`"},
+				{"path": "openslides-auth-service", "type": "commit", "sha": "`+testGoHead+`"}
+			]}`)
+		case "/repos/OpenSlides/OpenSlides/branches":
+			writeJSON(w, `[{"name": "main", "commit": {"sha": "`+testMainHead+`"}}]`)
+		case "/repos/OpenSlides/openslides-auth-service/branches":
+			writeJSON(w, `[{"name": "feature/x", "commit": {"sha": "`+testGoHead+`"}}]`)
+		case "/repos/OpenSlides/openslides-vote-service/branches":
+			writeJSON(w, `[{"name": "feature/x", "commit": {"sha": "`+testNewGoFull+`"}}]`)
+		case "/repos/OpenSlides/openslides-auth-service/commits/" + testGoHead:
+			writeJSON(w, `{"sha": "`+testGoHead+`", "commit": {"committer": {"date": "2026-12-01T10:00:00Z"}}}`)
+		default:
+			t.Errorf("unexpected path %s", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+
+	for i := 0; i < 10; i++ {
+		_, repo, err := eng.BranchLastCommit(context.Background(), "feature/x")
+		if err != nil {
+			t.Fatalf("BranchLastCommit: %v", err)
+		}
+		if repo != "openslides-auth-service" {
+			t.Fatalf("iter %d: repo = %q, want openslides-auth-service deterministically", i, repo)
+		}
+	}
+}

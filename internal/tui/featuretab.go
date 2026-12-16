@@ -627,12 +627,11 @@ func (t *featureTab) startUpdate(branches []housekeeping.FeatureBranch, verbose 
 				},
 			})
 			if err != nil {
-				results = append(results, housekeeping.FeatureUpdateResult{
-					Repo:    b.Repo,
-					Branch:  b.Name,
-					Message: err.Error(),
-					Stage:   "error",
-				})
+				res.Message = err.Error()
+				if res.Stage == "" {
+					res.Stage = "error"
+				}
+				results = append(results, res)
 				continue
 			}
 			if res.OK {

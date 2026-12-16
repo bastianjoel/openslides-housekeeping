@@ -170,3 +170,48 @@ func TestFindOpenPRByHeadOwnerFilter(t *testing.T) {
 		t.Fatalf("any-owner lookup = %+v, want PR 1 from the bot", pr)
 	}
 }
+
+func TestUserLoginCacheIsolatedByToken(t *testing.T) {
+	dir := t.TempDir()
+	serveUser := func(login string) *Service {
+		t.Helper()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			r.URL.Path = strings.TrimPrefix(r.URL.Path, "/api/v3")
+			if r.URL.Path != "/user" {
+				t.Errorf("unexpected path %s", r.URL.Path)
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"login": "` + login + `"}`))
+		}))
+		t.Cleanup(srv.Close)
+
+		client, err := github.NewClient(github.WithEnterpriseURLs(srv.URL+"/", srv.URL+"/"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg := config.Default()
+		return &Service{
+			client:          client,
+			cfg:             cfg,
+			token:           "token-" + login,
+			cache:           cache.New(dir, true),
+			repoMethods:     map[string]mergeMethods{},
+			branchCache:     map[string]cachedBranches{},
+			protectionCache: map[string]cachedProtection{},
+			gates:           map[string]*gate{},
+		}
+	}
+
+	sAlice := serveUser("alice")
+	if got, err := sAlice.UserLogin(context.Background()); err != nil || got != "alice" {
+		t.Fatalf("alice UserLogin = %q, %v", got, err)
+	}
+
+	// Different token sharing the same disk cache dir must NOT get "alice".
+	sBob := serveUser("bob")
+	if got, err := sBob.UserLogin(context.Background()); err != nil || got != "bob" {
+		t.Fatalf("bob UserLogin = %q, %v (leaked stale token cache)", got, err)
+	}
+}
