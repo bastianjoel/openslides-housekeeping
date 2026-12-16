@@ -194,8 +194,9 @@ func savePRSnapshot(eng *Engine, entries []PRWithChecks) {
 
 // OpenUpdatePR is an open update PR without its check state.
 type OpenUpdatePR struct {
-	Repo      string
-	Number    int
+	Repo   string
+	Number int
+	// Kind is PinGo, PinMeta or PinGoMeta, matching the head branch prefix.
 	Kind      PinKind
 	URL       string
 	HeadOwner string
@@ -225,7 +226,10 @@ func OpenUpdatePRsByBranch(ctx context.Context, eng *Engine, extraRepos []string
 				continue
 			}
 			kind := PinGo
-			if strings.HasPrefix(pr.HeadRef, "dep/update-meta-") {
+			switch {
+			case strings.HasPrefix(pr.HeadRef, "dep/update-go-meta-"):
+				kind = PinGoMeta
+			case strings.HasPrefix(pr.HeadRef, "dep/update-meta-"):
 				kind = PinMeta
 			}
 			index[pr.BaseRef] = append(index[pr.BaseRef], OpenUpdatePR{

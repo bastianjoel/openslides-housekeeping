@@ -37,6 +37,8 @@ func TestIsUpdatePR(t *testing.T) {
 	}{
 		{"openslides-automation[bot]", "dep/update-go-main", "Update openslides-go (main)", true},
 		{"someone", "dep/update-meta-staging/4.3.10", "random title", true},
+		{"someone", "dep/update-go-meta-main", "random title", true},
+		{"someone", "dep/update-go-meta-feature/vote", "Update openslides-go and meta repository (feature/vote)", true},
 		{"someone", "feature/thing", "Update meta repository (main)", true},
 		{"someone", "feature/thing", "fix: something", false},
 		{"openslides-automation[bot]", "feature/thing", " unrelated", true}, // bot author always counts

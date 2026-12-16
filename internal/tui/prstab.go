@@ -19,6 +19,7 @@ type prsTab struct {
 	entries   []housekeeping.PRWithChecks
 	cursor    int
 	expanded  map[string]bool // repo#number -> show check details
+	marked    map[string]bool // repo#number -> marked for bulk merge
 	loading   bool
 	fromCache bool // entries came from the on-disk snapshot, not a fresh scan
 	err       string
@@ -26,7 +27,7 @@ type prsTab struct {
 }
 
 func newPRsTab(ui *UI) *prsTab {
-	return &prsTab{ui: ui, expanded: map[string]bool{}}
+	return &prsTab{ui: ui, expanded: map[string]bool{}, marked: map[string]bool{}}
 }
 
 // prsRepoMsg carries the fresh update PRs of a single repo, applied while
@@ -49,10 +50,20 @@ type mergeDoneMsg struct {
 	err    error
 }
 
+// bulkMergeDoneMsg is the outcome of merging several PRs one after another.
+type bulkMergeDoneMsg struct {
+	merged []housekeeping.PRWithChecks // successfully merged, in list order
+	failed int
+	note   string
+}
+
 func (t *prsTab) Name() string { return "PRs" }
 
 func (t *prsTab) Help() string {
-	return "j/k: select · enter: check details · m: merge · o: open in browser · r: refresh"
+	if len(t.marked) > 0 {
+		return fmt.Sprintf("space: unselect · m: merge %d selected · x: clear · o: open · r: refresh", len(t.marked))
+	}
+	return "j/k: select · space: mark · m: merge · o: open in browser · r: refresh"
 }
 
 func (t *prsTab) InterceptsKeys() bool { return false }
@@ -153,11 +164,17 @@ func (t *prsTab) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return nil, t.reload()
 		}
 		t.ui.SetStatus(fmt.Sprintf("merged %s/%s#%d (%s)", t.ui.Cfg.Org, msg.repo, msg.number, housekeeping.ShortSHA(msg.sha)), false)
-		for i, e := range t.entries {
-			if e.Info.Repo == msg.repo && e.Info.Number == msg.number {
-				t.entries = append(t.entries[:i], t.entries[i+1:]...)
-				break
-			}
+		t.dropEntry(msg.repo, msg.number)
+		delete(t.marked, entryKey(msg.repo, msg.number))
+		t.clampCursor()
+		return nil, t.reload()
+
+	case bulkMergeDoneMsg:
+		t.removeMerged(msg.merged)
+		if msg.failed > 0 {
+			t.ui.SetStatus("bulk merge: "+msg.note, true)
+		} else {
+			t.ui.SetStatus("merged "+msg.note, false)
 		}
 		t.clampCursor()
 		return nil, t.reload()
@@ -189,14 +206,26 @@ func (t *prsTab) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				t.ui.SetStatus("opened "+e.Info.URL, false)
 			}
 			return nil, nil
-		case "enter", " ", "l", "right":
+		case "enter", "l", "right":
 			if e, ok := t.selected(); ok {
 				k := entryKey(e.Info.Repo, e.Info.Number)
 				t.expanded[k] = !t.expanded[k]
 			}
 			return nil, nil
+		case " ":
+			if e, ok := t.selected(); ok {
+				t.toggleMarked(e)
+			}
+			return nil, nil
+		case "x":
+			if len(t.marked) > 0 {
+				t.marked = map[string]bool{}
+				t.ui.SetStatus("selection cleared", false)
+			}
+			return nil, nil
 		case "m":
-			return t.requestMerge()
+			t.requestMerge()
+			return nil, nil
 		}
 	}
 	return nil, nil
@@ -212,6 +241,16 @@ func (t *prsTab) clampCursor() {
 	}
 	if t.cursor < 0 {
 		t.cursor = 0
+	}
+}
+
+// dropEntry removes a PR from the shown list (it was just merged).
+func (t *prsTab) dropEntry(repo string, number int) {
+	for i, e := range t.entries {
+		if e.Info.Repo == repo && e.Info.Number == number {
+			t.entries = append(t.entries[:i], t.entries[i+1:]...)
+			break
+		}
 	}
 }
 
@@ -249,14 +288,21 @@ func replaceRepoEntries(entries []housekeeping.PRWithChecks, repo string, fresh 
 	return out
 }
 
-func (t *prsTab) requestMerge() (tea.Model, tea.Cmd) {
+// requestMerge merges the marked PRs when there are any, otherwise the PR
+// under the cursor.
+func (t *prsTab) requestMerge() {
+	// Bulk mode: merge every marked PR after confirming the list.
+	if len(t.marked) > 0 {
+		t.requestBulkMerge()
+		return
+	}
 	e, ok := t.selected()
 	if !ok {
-		return nil, nil
+		return
 	}
 	if reason, mergeable := housekeeping.MergeBlocker(e); !mergeable {
 		t.ui.SetStatus(fmt.Sprintf("%s#%d cannot be merged: %s", e.Info.Repo, e.Info.Number, reason), true)
-		return nil, nil
+		return
 	}
 	eng := t.ui.Eng
 	info := e.Info
@@ -266,7 +312,99 @@ func (t *prsTab) requestMerge() (tea.Model, tea.Cmd) {
 		return mergeDoneMsg{repo: info.Repo, number: info.Number, sha: sha, err: err}
 	}
 	t.ui.Confirm(text, cmd, nil)
-	return nil, nil
+}
+
+// toggleMarked marks or unmarks a PR for the bulk merge.
+func (t *prsTab) toggleMarked(e housekeeping.PRWithChecks) {
+	k := entryKey(e.Info.Repo, e.Info.Number)
+	if t.marked[k] {
+		delete(t.marked, k)
+	} else {
+		t.marked[k] = true
+	}
+}
+
+// markedEntries returns the marked PRs in list order.
+func (t *prsTab) markedEntries() []housekeeping.PRWithChecks {
+	var out []housekeeping.PRWithChecks
+	for _, e := range t.entries {
+		if t.marked[entryKey(e.Info.Repo, e.Info.Number)] {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+// removeMerged drops the merged entries from the shown list, so a bulk
+// merge shows its effect immediately even while the background refresh runs.
+func (t *prsTab) removeMerged(merged []housekeeping.PRWithChecks) {
+	if len(merged) == 0 {
+		return
+	}
+	done := map[string]bool{}
+	for _, e := range merged {
+		k := entryKey(e.Info.Repo, e.Info.Number)
+		done[k] = true
+		delete(t.marked, k)
+	}
+	kept := t.entries[:0]
+	for _, e := range t.entries {
+		if !done[entryKey(e.Info.Repo, e.Info.Number)] {
+			kept = append(kept, e)
+		}
+	}
+	t.entries = kept
+}
+
+// requestBulkMerge confirms the marked PRs (skipping the blocked ones with
+// a note) and merges the allowed ones sequentially.
+func (t *prsTab) requestBulkMerge() {
+	var entries []housekeeping.PRWithChecks
+	var blocked []string
+	for _, e := range t.markedEntries() {
+		if reason, mergeable := housekeeping.MergeBlocker(e); !mergeable {
+			blocked = append(blocked, fmt.Sprintf("%s#%d: %s", e.Info.Repo, e.Info.Number, reason))
+			continue
+		}
+		entries = append(entries, e)
+	}
+	if len(entries) == 0 {
+		t.ui.SetStatus("none of the marked PRs can be merged ("+strings.Join(blocked, "; ")+")", true)
+		return
+	}
+
+	eng := t.ui.Eng
+	org := eng.GitHub().Cfg().Org
+	lines := []string{fmt.Sprintf("Merge %d PR%s:", len(entries), plural(len(entries)))}
+	for _, e := range entries {
+		lines = append(lines, fmt.Sprintf("  • %s/%s#%d — %s", org, e.Info.Repo, e.Info.Number, e.Info.Title))
+	}
+	for _, b := range blocked {
+		lines = append(lines, styleDim.Render("  – skipped "+b))
+	}
+	text := strings.Join(lines, "\n")
+
+	cmd := func() tea.Msg {
+		var merged []housekeeping.PRWithChecks
+		failed := 0
+		var notes []string
+		for _, e := range entries {
+			sha, err := eng.GitHub().MergePR(context.Background(), e.Info, ghserv.MergeOptions{SHA: e.Info.HeadSHA})
+			if err != nil {
+				failed++
+				notes = append(notes, fmt.Sprintf("%s#%d: %v", e.Info.Repo, e.Info.Number, err))
+				continue
+			}
+			merged = append(merged, e)
+			notes = append(notes, fmt.Sprintf("%s/%s#%d (%s)", org, e.Info.Repo, e.Info.Number, housekeeping.ShortSHA(sha)))
+		}
+		note := strings.Join(notes, ", ")
+		if failed > 0 {
+			note = fmt.Sprintf("%d merged, %d failed: %s", len(merged), failed, note)
+		}
+		return bulkMergeDoneMsg{merged: merged, failed: failed, note: note}
+	}
+	t.ui.Confirm(text, cmd, nil)
 }
 
 func (t *prsTab) View(width, height int) string {
@@ -282,7 +420,7 @@ func (t *prsTab) View(width, height int) string {
 
 	tw := titleWidth(width)
 	header := row(
-		styleHeaderCell.Render(cell("", 2)),
+		styleHeaderCell.Render(cell("", 4)),
 		styleHeaderCell.Render(cell("REPO", 26)),
 		styleHeaderCell.Render(cell("#", 6)),
 		styleHeaderCell.Render(cell("TITLE", tw)),
@@ -305,8 +443,12 @@ func (t *prsTab) View(width, height int) string {
 				marker = styleCursor.Render("▸ ")
 			}
 		}
+		flag := "  "
+		if t.marked[entryKey(e.Info.Repo, e.Info.Number)] {
+			flag = styleAccent.Render("● ")
+		}
 		lines = append(lines, row(
-			marker,
+			marker+flag,
 			cell(e.Info.Repo, 26),
 			cell(fmt.Sprintf("#%d", e.Info.Number), 6),
 			cell(e.Info.Title, tw),
@@ -341,7 +483,7 @@ func (t *prsTab) View(width, height int) string {
 }
 
 func titleWidth(width int) int {
-	w := width - 2 - 26 - 6 - 20 - 18 - 5
+	w := width - 4 - 26 - 6 - 20 - 18 - 5
 	if w < 10 {
 		w = 10
 	}

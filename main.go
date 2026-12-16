@@ -314,6 +314,7 @@ type syncCmd struct {
 	Branch     string `short:"b" required:"" help:"Branch of the main repo to sync." name:"branch"`
 	GoTarget   string `help:"openslides-go target: empty = lib/openslides-go gitlink of the branch; otherwise a SHA or a branch name in openslides-go." name:"go-target"`
 	MetaTarget string `help:"openslides-meta target: empty = majority pin; otherwise a SHA or a branch name in openslides-meta." name:"meta-target"`
+	Combined   bool   `help:"Open one PR updating openslides-go and openslides-meta together for repos lagging on both pins."`
 	DryRun     bool   `help:"Only show what would be done."`
 	Yes        bool   `short:"y" help:"Skip the confirmation."`
 }
@@ -325,7 +326,7 @@ func (c syncCmd) Run(ac appCtx, cli *CLI) error {
 		return err
 	}
 
-	req := housekeeping.SyncRequest{Branch: c.Branch, GoTarget: c.GoTarget, MetaTarget: c.MetaTarget}
+	req := housekeeping.SyncRequest{Branch: c.Branch, GoTarget: c.GoTarget, MetaTarget: c.MetaTarget, Combined: c.Combined}
 	plan, err := eng.PlanSync(ctx, req, nil)
 	if err != nil {
 		return err

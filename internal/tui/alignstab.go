@@ -66,19 +66,20 @@ type alignPRsMsg struct {
 	err   error
 }
 
-// syncItemMsg carries the plan item found for the pin the user wants to fix.
+// syncItemMsg carries the plan item(s) found for the pin(s) the user
+// wants to fix.
 type syncItemMsg struct {
 	branch string
 	repo   string
 	kind   housekeeping.PinKind
-	item   *housekeeping.SyncItem
+	items  []housekeeping.SyncItem
 	err    error
 }
 
-// syncRunDoneMsg is the outcome of executing a single item plan.
+// syncRunDoneMsg is the outcome of executing single item or bulk plans.
 type syncRunDoneMsg struct {
 	branch  string
-	repo    string
+	label   string
 	results []housekeeping.SyncResult
 	err     error
 }
@@ -88,9 +89,9 @@ func (t *alignTab) Name() string { return "Alignment" }
 func (t *alignTab) Help() string {
 	verbose := " · v: verbose(" + onOff(t.ui.Cfg.Verbose) + ")"
 	if t.detail {
-		return "j/k: pin · o: open PR · c: recheck · esc: back to branches" + verbose
+		return "j/k: pin · o: open PR · p: PRs for all repos · c: recheck · esc: back" + verbose
 	}
-	return "j/k: branch · enter: pin details · o: open PR · c: recheck · a: check all" + verbose
+	return "j/k: branch · enter: pin details · o: open PR · p: all-repos PRs · c: recheck · a: check all" + verbose
 }
 
 func (t *alignTab) InterceptsKeys() bool { return false }
@@ -208,38 +209,41 @@ func (t *alignTab) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			t.ui.SetStatus(fmt.Sprintf("plan for %s failed: %v", msg.repo, msg.err), true)
 			return nil, nil
 		}
-		if msg.item == nil {
+		items := msg.items
+		if len(items) == 0 {
 			t.ui.SetStatus(fmt.Sprintf("%s: nothing to update on %s", msg.repo, msg.branch), false)
 			return nil, nil
 		}
-		item := *msg.item
-		if item.Action == housekeeping.ActionSkip {
-			t.ui.SetStatus(fmt.Sprintf("%s: %s", item.Repo, item.SkipReason), true)
+		if len(items) == 1 {
+			item := items[0]
+			if item.Action == housekeeping.ActionSkip {
+				t.ui.SetStatus(fmt.Sprintf("%s: %s", item.Repo, item.SkipReason), true)
+				return nil, nil
+			}
+			t.runPlan(item.Branch, fmt.Sprintf("%s (%s)", item.Repo, item.Kind),
+				&housekeeping.SyncPlan{Branch: item.Branch, Items: []housekeeping.SyncItem{item}})
 			return nil, nil
 		}
-		eng := t.ui.Eng
-		plan := &housekeeping.SyncPlan{Branch: item.Branch, Items: []housekeeping.SyncItem{item}}
-		verb := "create update PR"
-		if item.Action == housekeeping.ActionUpdatePR {
-			verb = "update existing update PR branch"
+		// Bulk mode (p key): every item of the branch plan.
+		var names []string
+		for _, item := range items {
+			if item.Action == housekeeping.ActionSkip {
+				continue
+			}
+			names = append(names, fmt.Sprintf("%s (%s)", item.Repo, item.Kind))
 		}
-		text := fmt.Sprintf("%s for %s on %s (%s %s -> %s)?",
-			verb, item.Repo, item.Branch, item.Kind,
-			housekeeping.ShortSHA(item.Current), housekeeping.ShortSHA(item.Target))
-		run := func() tea.Msg {
-			results, err := eng.ExecuteSync(context.Background(), plan, housekeeping.SyncOptions{
-				Verbose: t.ui.Cfg.Verbose,
-			})
-			return syncRunDoneMsg{branch: item.Branch, repo: item.Repo, results: results, err: err}
+		if len(names) == 0 {
+			t.ui.SetStatus(msg.branch+": every repo is already up to date", false)
+			return nil, nil
 		}
-		t.syncing = true
-		t.ui.Confirm(text, run, func() { t.syncing = false })
+		plan := &housekeeping.SyncPlan{Branch: msg.branch, Items: items}
+		t.runPlan(msg.branch, strings.Join(names, ", "), plan)
 		return nil, nil
 
 	case syncRunDoneMsg:
 		t.syncing = false
 		if msg.err != nil {
-			t.ui.SetStatus(fmt.Sprintf("sync of %s failed: %v", msg.repo, msg.err), true)
+			t.ui.SetStatus(fmt.Sprintf("sync of %s failed: %v", msg.label, msg.err), true)
 			return nil, nil
 		}
 		ok, note := 0, ""
@@ -254,9 +258,9 @@ func (t *alignTab) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 		if ok > 0 {
-			t.ui.SetStatus(fmt.Sprintf("%s: %s", msg.repo, note), false)
+			t.ui.SetStatus(fmt.Sprintf("%s: %s", msg.label, note), false)
 		} else {
-			t.ui.SetStatus(fmt.Sprintf("%s: %s", msg.repo, note), true)
+			t.ui.SetStatus(fmt.Sprintf("%s: %s", msg.label, note), true)
 		}
 		go t.runChecks([]string{msg.branch})
 		t.fetchOpenPRs()
@@ -295,6 +299,12 @@ func (t *alignTab) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			t.planning = true
 			return nil, t.requestSinglePR(pin)
+		case "p":
+			if b := t.SelectedBranch(); b != "" {
+				t.planning = true
+				return nil, t.requestBranchPlan(b)
+			}
+			return nil, nil
 		case "c":
 			if b := t.SelectedBranch(); b != "" {
 				return nil, t.checkBranch(b)
@@ -436,12 +446,50 @@ func (t *alignTab) requestSinglePR(pin housekeeping.Pin) tea.Cmd {
 		}
 		for _, item := range plan.Items {
 			if item.Repo == pin.Service && item.Kind == pin.Kind {
-				found := item
-				return syncItemMsg{branch: branch, repo: pin.Service, kind: pin.Kind, item: &found}
+				return syncItemMsg{branch: branch, repo: pin.Service, kind: pin.Kind,
+					items: []housekeeping.SyncItem{item}}
 			}
 		}
 		return syncItemMsg{branch: branch, repo: pin.Service, kind: pin.Kind}
 	}
+}
+
+// requestBranchPlan plans the sync of the selected branch and offers every
+// actionable item at once (openslides-go update PRs for all repos).
+func (t *alignTab) requestBranchPlan(branch string) tea.Cmd {
+	eng := t.ui.Eng
+	return func() tea.Msg {
+		plan, err := eng.PlanSync(context.Background(), housekeeping.SyncRequest{Branch: branch}, nil)
+		if err != nil {
+			return syncItemMsg{branch: branch, err: err}
+		}
+		return syncItemMsg{branch: branch, repo: branch, items: plan.Actionable()}
+	}
+}
+
+// runPlan asks for confirmation and executes the plan.
+func (t *alignTab) runPlan(branch, label string, plan *housekeeping.SyncPlan) {
+	eng := t.ui.Eng
+	verb := "create update PRs"
+	allUpdate := true
+	for _, item := range plan.Items {
+		if item.Action != housekeeping.ActionUpdatePR {
+			allUpdate = false
+			break
+		}
+	}
+	if allUpdate {
+		verb = "update the existing update PR branches"
+	}
+	text := fmt.Sprintf("%s on %s — %s?", verb, branch, label)
+	run := func() tea.Msg {
+		results, err := eng.ExecuteSync(context.Background(), plan, housekeeping.SyncOptions{
+			Verbose: t.ui.Cfg.Verbose,
+		})
+		return syncRunDoneMsg{branch: branch, label: label, results: results, err: err}
+	}
+	t.syncing = true
+	t.ui.Confirm(text, run, func() { t.syncing = false })
 }
 
 // checkAll marks every branch as checking and streams the reports.

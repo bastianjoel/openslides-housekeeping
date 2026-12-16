@@ -99,7 +99,7 @@ func Default() *Config {
 		// submodule.
 		GoGenerateRepos: []string{"openslides-autoupdate-service"},
 		BotLogins:       []string{"openslides-automation[bot]", "openslides-automation"},
-		HeadPrefixes:    []string{"dep/update-go-", "dep/update-meta-"},
+		HeadPrefixes:    []string{"dep/update-go-meta-", "dep/update-go-", "dep/update-meta-"},
 		TitleHints:      []string{"Update openslides-go", "Update meta repository"},
 		RemoteScheme:    "ssh",
 		ForkPRs:         true,

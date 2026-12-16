@@ -19,6 +19,7 @@ type syncTab struct {
 	focus       int // 0: branch, 1: go target, 2: meta target
 	insert      bool
 	dryRun      bool
+	combined    bool // one PR per repo updating go + meta together
 
 	planLoading bool
 	plan        *housekeeping.SyncPlan
@@ -51,7 +52,7 @@ func (t *syncTab) Help() string {
 	if t.insert {
 		return "type: edit · tab/enter: next field · esc: done"
 	}
-	return "i: edit · j/k: field · p: plan · x: execute · d: dry-run · v: verbose(" + onOff(t.ui.Cfg.Verbose) + ")"
+	return "i: edit · j/k: field · p: plan · x: execute · d: dry-run(" + onOff(t.dryRun) + ") · c: combined(" + onOff(t.combined) + ") · v: verbose(" + onOff(t.ui.Cfg.Verbose) + ")"
 }
 
 func (t *syncTab) InterceptsKeys() bool { return t.insert }
@@ -78,6 +79,7 @@ func (t *syncTab) request() housekeeping.SyncRequest {
 		Branch:     strings.TrimSpace(t.branchInput),
 		GoTarget:   strings.TrimSpace(t.goInput),
 		MetaTarget: strings.TrimSpace(t.metaInput),
+		Combined:   t.combined,
 	}
 }
 
@@ -140,6 +142,10 @@ func (t *syncTab) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "d":
 			t.dryRun = !t.dryRun
 			t.ui.SetStatus("dry-run "+onOff(t.dryRun), false)
+			return nil, nil
+		case "c":
+			t.combined = !t.combined
+			t.ui.SetStatus("combined go+meta PRs "+onOff(t.combined), false)
 			return nil, nil
 		case "v":
 			t.ui.Cfg.Verbose = !t.ui.Cfg.Verbose

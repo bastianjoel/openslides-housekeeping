@@ -21,6 +21,8 @@ const (
 	PinGo PinKind = "go"
 	// PinMeta pins openslides-meta via the meta submodule.
 	PinMeta PinKind = "meta"
+	// PinGoMeta updates openslides-go and openslides-meta in one PR.
+	PinGoMeta PinKind = "go+meta"
 )
 
 // Pin is a single openslides-go or openslides-meta version reference found

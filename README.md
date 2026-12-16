@@ -22,23 +22,28 @@ It ships both an interactive **TUI** (the default) and a **CLI**.
   that only exists in some services is checked against those (missing
   branches are reported, not fatal).
 - **PR monitoring** — lists open update PRs from the bot
-  (`openslides-automation[bot]`, heads `dep/update-{go,meta}-<branch>`)
+  (`openslides-automation[bot]`, heads `dep/update-{go,meta,go-meta}-<branch>`)
   and your own forks, shows their check/pipeline status. The list appears
   immediately from an on-disk snapshot of the last collection and refreshes
   in the background, repo by repo, so merged PRs disappear and new ones
   appear without waiting for the full scan. Lists are refreshed manually
   (`r` in the TUI); the footer shows when they were last updated.
 - **Merging** — merges update PRs (squash by default) once all checks
-  passed.
+  passed. In the TUI several PRs can be marked (`space`) and merged in one
+  go (`m`); blocked PRs are listed as skipped instead of failing the rest.
 - **Sync** — for branches where services fell behind: commits the new pins
   (via `go get` + `go mod tidy` for go, git index update for meta), force
   pushes the bot-convention branch `dep/update-{go,meta}-<branch>` to
   **your fork** (created on demand if you don't have one yet) and opens
   the update PR from `your-fork:dep/update-…` against the upstream repo.
   `--no-fork` pushes to the org repo instead (requires write access).
-  Existing PRs are only reused when the head branch lives in your own
+  With `--combined` (TUI sync tab: `c`) a repo lagging on both pins gets
+  **one** PR updating openslides-go and openslides-meta together
+  (`dep/update-go-meta-<branch>`) instead of two separate PRs. Existing
+  PRs are only reused when the head branch lives in your own
   fork; bot PRs from the upstream repo are never touched. From the TUI
-  alignment pane a single lagging repo can be updated on its own. Like
+  alignment pane a single lagging repo (`o`) or every lagging repo of a
+  branch at once (`p`) can be updated. Like
   the upstream automation, meta update PRs run `go generate ./...` inside
   openslides-go (meta submodule checked out at the new pin first), and go
   update PRs run it in the autoupdate service, so generated code is
@@ -143,6 +148,10 @@ openslides-housekeeping sync -b feature/vote-back -v
 
 # pin to explicit targets (SHA or branch name inside the source repo)
 openslides-housekeeping sync -b main --go-target main --meta-target 41dea1f2
+
+# one PR per repo updating openslides-go + openslides-meta together
+# (repos that lag on both pins; otherwise separate PRs as usual)
+openslides-housekeeping sync -b feature/search --combined
 ```
 
 Empty targets are resolved automatically:
@@ -174,12 +183,14 @@ Run `openslides-housekeeping` (no arguments). Three panes, switchable with
 `1`/`2`/`3`, `tab`/`shift+tab`:
 
 - **PRs** — update PRs with check status.
-  `j/k` select, `enter`/`space` expand or collapse the details — commit
+  `j/k` select, `enter` expand or collapse the details — commit
   range from base to head with the head commit's date, the PR URL and the
   per-check breakdown (which checks are still running or failed, worst
-  first) —, `o` open in
-  browser, `m` merge (with confirmation, only when checks passed), `r`
-  refresh manually. The footer shows when the list was last updated.
+  first) —, `space` marks a PR for bulk merging (●), `m` merges the marked
+  PRs one after another (or the single selected PR when nothing is
+  marked; with confirmation, only when checks passed — blocked PRs are
+  listed as skipped), `x` clears the marks, `o` open in
+  browser, `r` refresh manually. The footer shows when the list was last updated.
 - **Alignment** — all configured branches with per-branch ✓/✗ status and a
   detail report of every pin. Branches without commits for more than three
   months are listed under a `STALE` category. Navigation is two-level:
@@ -187,7 +198,9 @@ Run `openslides-housekeeping` (no arguments). Three panes, switchable with
   branch where `j/k` moves between the pins, and `esc` returns
   to the branch list. `o` opens (or updates) the update PR for exactly the
   selected pin's repository — pushed to your fork, with confirmation and a
-  skip reason when the branch does not exist in that repo —, `c` rechecks
+  skip reason when the branch does not exist in that repo —, `p` plans the
+  openslides-go update PRs for **all** repos of the branch in one go
+  (skipping repos that are up to date or lack the branch), `c` rechecks
   the selected branch,
   `a` rechecks all. Checks run on the initial load and then only manually;
   the footer shows the time of the last report. Non-blocking observations
@@ -198,7 +211,8 @@ Run `openslides-housekeeping` (no arguments). Three panes, switchable with
   below it (useful when opening a browser does not work). Every pin shows
   the committer date of its pinned commit next to the hash.
 - **Sync** — form for branch + optional go/meta targets. `p` builds the
-  plan, `d` toggles dry-run, `x` executes (with confirmation), `i` edits a
+  plan, `d` toggles dry-run, `c` toggles combined go+meta PRs (one PR per
+  repo that lags on both pins), `x` executes (with confirmation), `i` edits a
   field, `v` toggles verbose logging (every git/go command and its output
   appears in the progress log — useful for long syncs).
 - **SSH passphrases** — when a sync step needs to push over SSH and your

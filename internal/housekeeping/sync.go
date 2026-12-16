@@ -25,6 +25,10 @@ type SyncRequest struct {
 	GoTarget string
 	// MetaTarget works like GoTarget for openslides-meta.
 	MetaTarget string
+	// Combined merges a lagging go and meta pin of the same repo into one
+	// update PR (head branch dep/update-go-meta-<branch>) instead of opening
+	// two separate PRs. Only used when both targets diverge.
+	Combined bool
 }
 
 // SyncAction describes what will happen for a sync item.
@@ -41,14 +45,17 @@ const (
 
 // SyncItem is one repo that needs (or does not need) an update.
 type SyncItem struct {
-	Repo       string
-	Branch     string // base branch inside the service repo
-	Kind       PinKind
-	Current    string
-	Target     string
-	Action     SyncAction
-	SkipReason string
-	HeadBranch string // dep/update-{go,meta}-<branch>
+	Repo    string
+	Branch  string // base branch inside the service repo
+	Kind    PinKind
+	Current string // pinned openslides-go commit
+	Target  string // target openslides-go commit
+	// MetaCurrent / MetaTarget carry the meta pin for Kind PinGoMeta.
+	MetaCurrent string
+	MetaTarget  string
+	Action      SyncAction
+	SkipReason  string
+	HeadBranch  string // dep/update-{go,meta,go-meta}-<branch>
 }
 
 // SyncPlan is the list of items for one branch.
@@ -118,8 +125,40 @@ func (e *Engine) PlanSync(ctx context.Context, req SyncRequest, report *BranchRe
 		return nil, metaErr
 	}
 
+	// Combined mode: a repo that lags on both pins becomes one item with
+	// kind go+meta; its individual pins are skipped in the loop below.
+	combined := map[string]bool{} // service -> handled as combined item
+	if req.Combined {
+		for _, goPin := range report.GoPins {
+			if SHAEquals(goPin.SHA, goTarget) || goTarget == "" {
+				continue
+			}
+			metaPin := findMetaPin(report.MetaPins, goPin.Service)
+			if metaPin == nil || SHAEquals(metaPin.SHA, metaTarget) || metaTarget == "" {
+				continue
+			}
+			item := SyncItem{
+				Repo:        goPin.Service,
+				Branch:      req.Branch,
+				Kind:        PinGoMeta,
+				Current:     goPin.SHA,
+				Target:      goTarget,
+				MetaCurrent: metaPin.SHA,
+				MetaTarget:  metaTarget,
+				HeadBranch:  headBranchFor(PinGoMeta, req.Branch),
+				Action:      ActionCreatePR,
+			}
+			e.fillSkipAndUpdate(ctx, &item)
+			plan.Items = append(plan.Items, item)
+			combined[goPin.Service] = true
+		}
+	}
+
 	// Build items for every pin that diverges from its target.
 	for _, pin := range append(append([]Pin{}, report.GoPins...), report.MetaPins...) {
+		if combined[pin.Service] {
+			continue // covered by the combined item
+		}
 		kind := pin.Kind
 		target := goTarget
 		if kind == PinMeta {
@@ -132,46 +171,55 @@ func (e *Engine) PlanSync(ctx context.Context, req SyncRequest, report *BranchRe
 			continue // already aligned
 		}
 
-		headBranch := headBranchFor(kind, req.Branch)
 		item := SyncItem{
 			Repo:       pin.Service,
 			Branch:     req.Branch,
 			Kind:       kind,
 			Current:    pin.SHA,
 			Target:     target,
-			HeadBranch: headBranch,
+			HeadBranch: headBranchFor(kind, req.Branch),
 			Action:     ActionCreatePR,
 		}
-
-		hasBranch, err := e.gh.HasBranch(ctx, pin.Service, req.Branch)
-		if err != nil {
-			item.Action = ActionSkip
-			item.SkipReason = fmt.Sprintf("branch %s not available: %v", req.Branch, err)
-			plan.Items = append(plan.Items, item)
-			continue
-		}
-		if !hasBranch {
-			item.Action = ActionSkip
-			item.SkipReason = fmt.Sprintf("branch %s does not exist in %s", req.Branch, pin.Service)
-			plan.Items = append(plan.Items, item)
-			continue
-		}
-
-		existing, err := e.findOwnUpdatePR(ctx, pin.Service, headBranch)
-		if err != nil {
-			item.Action = ActionSkip
-			item.SkipReason = fmt.Sprintf("could not check existing PRs: %v", err)
-			plan.Items = append(plan.Items, item)
-			continue
-		}
-		if existing != nil {
-			item.Action = ActionUpdatePR
-		}
-
+		e.fillSkipAndUpdate(ctx, &item)
 		plan.Items = append(plan.Items, item)
 	}
 
 	return plan, nil
+}
+
+// fillSkipAndUpdate resolves the availability of the item's base branch and
+// whether an update PR branch already exists, adjusting the action.
+func (e *Engine) fillSkipAndUpdate(ctx context.Context, item *SyncItem) {
+	hasBranch, err := e.gh.HasBranch(ctx, item.Repo, item.Branch)
+	if err != nil {
+		item.Action = ActionSkip
+		item.SkipReason = fmt.Sprintf("branch %s not available: %v", item.Branch, err)
+		return
+	}
+	if !hasBranch {
+		item.Action = ActionSkip
+		item.SkipReason = fmt.Sprintf("branch %s does not exist in %s", item.Branch, item.Repo)
+		return
+	}
+	existing, err := e.findOwnUpdatePR(ctx, item.Repo, item.HeadBranch)
+	if err != nil {
+		item.Action = ActionSkip
+		item.SkipReason = fmt.Sprintf("could not check existing PRs: %v", err)
+		return
+	}
+	if existing != nil {
+		item.Action = ActionUpdatePR
+	}
+}
+
+// findMetaPin returns the meta pin of the service, or nil.
+func findMetaPin(pins []Pin, service string) *Pin {
+	for i := range pins {
+		if pins[i].Service == service {
+			return &pins[i]
+		}
+	}
+	return nil
 }
 
 // findOwnUpdatePR looks up the open update PR that this tool can update:
@@ -216,6 +264,8 @@ func headBranchFor(kind PinKind, branch string) string {
 		return "dep/update-go-" + branch
 	case PinMeta:
 		return "dep/update-meta-" + branch
+	case PinGoMeta:
+		return "dep/update-go-meta-" + branch
 	}
 	return "dep/update-" + string(kind) + "-" + branch
 }
@@ -227,13 +277,14 @@ func (e *Engine) ExecuteSync(ctx context.Context, plan *SyncPlan, opts SyncOptio
 	for _, item := range plan.Actionable() {
 		if opts.DryRun {
 			opts.logf("[dry-run] would %s in %s (%s %s -> %s)",
-				actionVerb(item.Action), item.Repo, item.Kind, ShortSHA(item.Current), ShortSHA(item.Target))
+				actionVerb(item.Action), item.Repo, item.Kind,
+				itemLabel(item), itemTarget(item))
 			results = append(results, SyncResult{Item: item, OK: true, Message: "dry run"})
 			continue
 		}
 
 		opts.logf("%s %s: %s %s -> %s", actionVerb(item.Action), item.Repo, item.Kind,
-			ShortSHA(item.Current), ShortSHA(item.Target))
+			itemLabel(item), itemTarget(item))
 		res, err := e.executeItem(ctx, item, opts)
 		if err != nil {
 			opts.logf("  error: %v", err)
@@ -257,6 +308,22 @@ func actionVerb(action SyncAction) string {
 	default:
 		return "skip"
 	}
+}
+
+// itemLabel renders the pinned commit(s) of an item for log lines.
+func itemLabel(item SyncItem) string {
+	if item.Kind == PinGoMeta {
+		return ShortSHA(item.Current) + "+meta " + ShortSHA(item.MetaCurrent)
+	}
+	return ShortSHA(item.Current)
+}
+
+// itemTarget renders the target commit(s) of an item for log lines.
+func itemTarget(item SyncItem) string {
+	if item.Kind == PinGoMeta {
+		return ShortSHA(item.Target) + "+meta " + ShortSHA(item.MetaTarget)
+	}
+	return ShortSHA(item.Target)
 }
 
 func (e *Engine) executeItem(ctx context.Context, item SyncItem, opts SyncOptions) (SyncResult, error) {
@@ -287,6 +354,13 @@ func (e *Engine) executeItem(ctx context.Context, item SyncItem, opts SyncOption
 		if err := e.updateMetaPin(ctx, cloneDir, item, opts); err != nil {
 			return SyncResult{}, err
 		}
+	case PinGoMeta:
+		if err := e.updateGoPin(ctx, cloneDir, item, opts); err != nil {
+			return SyncResult{}, err
+		}
+		if err := e.updateMetaPin(ctx, cloneDir, item, opts); err != nil {
+			return SyncResult{}, err
+		}
 	default:
 		return SyncResult{}, fmt.Errorf("unknown pin kind %q", item.Kind)
 	}
@@ -302,8 +376,11 @@ func (e *Engine) executeItem(ctx context.Context, item SyncItem, opts SyncOption
 	}
 
 	commitMsg := "Update openslides-go"
-	if item.Kind == PinMeta {
+	switch item.Kind {
+	case PinMeta:
 		commitMsg = "Update meta repository"
+	case PinGoMeta:
+		commitMsg = "Update openslides-go and meta repository"
 	}
 	if _, err := runGit(ctx, cloneDir, opts, "add", "-A"); err != nil {
 		return SyncResult{}, err
@@ -344,8 +421,7 @@ func (e *Engine) executeItem(ctx context.Context, item SyncItem, opts SyncOption
 		return res, fmt.Errorf("look up existing PR: %w", err)
 	}
 	if existing != nil {
-		body := fmt.Sprintf("Updated by `openslides-housekeeping`: %s pinned to [%s](%s).",
-			kindLabel(item.Kind), ShortSHA(item.Target), e.commitURL(e.sourceRepoFor(item.Kind), item.Target))
+		body := fmt.Sprintf("Updated by `openslides-housekeeping`: %s.", e.itemBody(item))
 		if err := e.gh.Comment(ctx, item.Repo, existing.Number, body); err != nil {
 			opts.logf("  warning: could not comment on PR: %v", err)
 		}
@@ -356,8 +432,7 @@ func (e *Engine) executeItem(ctx context.Context, item SyncItem, opts SyncOption
 	}
 
 	title := fmt.Sprintf("Update %s (%s)", kindLabel(item.Kind), item.Branch)
-	body := fmt.Sprintf("Triggered by commit [%s](%s)\n\n_Automated by openslides-housekeeping._",
-		ShortSHA(item.Target), e.commitURL(e.sourceRepoFor(item.Kind), item.Target))
+	body := fmt.Sprintf("Triggered by %s\n\n_Automated by openslides-housekeeping._", e.itemBody(item))
 	if opts.Verbose {
 		opts.logf("  creating PR %s/%s: %s -> %s", e.cfg.Org, item.Repo, prHead, item.Branch)
 	}
@@ -382,10 +457,25 @@ func (e *Engine) sourceRepoFor(kind PinKind) string {
 }
 
 func kindLabel(kind PinKind) string {
-	if kind == PinMeta {
+	switch kind {
+	case PinMeta:
 		return "meta repository"
+	case PinGoMeta:
+		return "openslides-go and meta repository"
+	default:
+		return "openslides-go"
 	}
-	return "openslides-go"
+}
+
+// itemBody describes the pinned commits of an item as a markdown fragment.
+func (e *Engine) itemBody(item SyncItem) string {
+	if item.Kind == PinGoMeta {
+		return fmt.Sprintf("openslides-go pinned to [%s](%s) and meta pinned to [%s](%s)",
+			ShortSHA(item.Target), e.commitURL(e.cfg.GoRepo, item.Target),
+			ShortSHA(item.MetaTarget), e.commitURL(e.cfg.MetaRepo, item.MetaTarget))
+	}
+	return fmt.Sprintf("%s pinned to [%s](%s)",
+		kindLabel(item.Kind), ShortSHA(item.Target), e.commitURL(e.sourceRepoFor(item.Kind), item.Target))
 }
 
 func (e *Engine) commitURL(repo, sha string) string {
@@ -403,8 +493,10 @@ func (e *Engine) updateGoPin(ctx context.Context, dir string, item SyncItem, opt
 		return err
 	}
 	// Mirror the setup-action matrix of the openslides-go automation: only
-	// the autoupdate service regenerates on a go pin update.
-	if slices.Contains(e.cfg.GoGenerateRepos, item.Repo) {
+	// the autoupdate service regenerates on a go pin update. Combined
+	// go+meta items regenerate once via updateMetaPin below when the repo
+	// is a go generate repo.
+	if slices.Contains(e.cfg.GoGenerateRepos, item.Repo) && item.Kind != PinGoMeta {
 		if err := runGoGenerate(ctx, dir, opts); err != nil {
 			return err
 		}
@@ -429,8 +521,9 @@ func (e *Engine) updateMetaPin(ctx context.Context, dir string, item SyncItem, o
 
 	// In openslides-go the generators read the meta submodule working tree,
 	// so check it out at the target commit and regenerate — exactly what
-	// the meta automation does via its setup action.
-	if item.Repo == e.cfg.GoRepo {
+	// the meta automation does via its setup action. Combined go+meta
+	// items in a go generate repo regenerate once as well.
+	if item.Repo == e.cfg.GoRepo || (item.Kind == PinGoMeta && slices.Contains(e.cfg.GoGenerateRepos, item.Repo)) {
 		opts.logf("  checking out %s submodule at %s", e.cfg.MetaSubmodulePath, ShortSHA(item.Target))
 		if _, err := runGit(ctx, dir, opts, "submodule", "update", "--init", "--depth", "1",
 			e.cfg.MetaSubmodulePath); err != nil {
