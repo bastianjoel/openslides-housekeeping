@@ -1,0 +1,549 @@
+package housekeeping
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+
+	"github.com/OpenSlides/openslides-housekeeping/internal/askpass"
+	"github.com/OpenSlides/openslides-housekeeping/internal/ghserv"
+)
+
+// SyncRequest describes which versions should be synced on which branch.
+type SyncRequest struct {
+	// Branch is the branch of the main repo to sync.
+	Branch string
+	// GoTarget is the desired openslides-go version: empty (auto: gitlink of
+	// lib/openslides-go on the branch), a commit SHA or a branch name of the
+	// openslides-go repo.
+	GoTarget string
+	// MetaTarget works like GoTarget for openslides-meta.
+	MetaTarget string
+}
+
+// SyncAction describes what will happen for a sync item.
+type SyncAction string
+
+const (
+	// ActionCreatePR opens a new update PR.
+	ActionCreatePR SyncAction = "create-pr"
+	// ActionUpdatePR force pushes onto the existing update PR branch.
+	ActionUpdatePR SyncAction = "update-pr"
+	// ActionSkip does nothing.
+	ActionSkip SyncAction = "skip"
+)
+
+// SyncItem is one repo that needs (or does not need) an update.
+type SyncItem struct {
+	Repo       string
+	Branch     string // base branch inside the service repo
+	Kind       PinKind
+	Current    string
+	Target     string
+	Action     SyncAction
+	SkipReason string
+	HeadBranch string // dep/update-{go,meta}-<branch>
+}
+
+// SyncPlan is the list of items for one branch.
+type SyncPlan struct {
+	Branch string
+	Items  []SyncItem
+}
+
+// Actionable returns the items that would be executed.
+func (p *SyncPlan) Actionable() []SyncItem {
+	var out []SyncItem
+	for _, item := range p.Items {
+		if item.Action != ActionSkip {
+			out = append(out, item)
+		}
+	}
+	return out
+}
+
+// SyncOptions controls the execution of a plan.
+type SyncOptions struct {
+	// DryRun only reports what would be done.
+	DryRun bool
+	// Verbose streams the output of every git/go command as it runs and
+	// logs additional steps (fork handling, PR creation).
+	Verbose bool
+	// Progress receives human readable progress messages.
+	Progress func(format string, args ...any)
+}
+
+func (o SyncOptions) logf(format string, args ...any) {
+	if o.Progress != nil {
+		o.Progress(format, args...)
+	}
+}
+
+// SyncResult is the outcome for one item.
+type SyncResult struct {
+	Item     SyncItem
+	OK       bool
+	PRNumber int
+	PRURL    string
+	Message  string
+}
+
+// PlanSync builds the sync plan for a request. If report is nil it is
+// computed first.
+func (e *Engine) PlanSync(ctx context.Context, req SyncRequest, report *BranchReport) (*SyncPlan, error) {
+	if report == nil {
+		var err error
+		report, err = e.Report(ctx, req.Branch)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	plan := &SyncPlan{Branch: req.Branch}
+
+	// Resolve targets. An explicitly requested target that cannot be
+	// resolved is an error; the automatic targets are best effort.
+	goTarget, goErr := e.resolveTarget(ctx, e.cfg.GoRepo, req.GoTarget, report.TargetGo)
+	if req.GoTarget != "" && goErr != nil {
+		return nil, goErr
+	}
+	metaTarget, metaErr := e.resolveTarget(ctx, e.cfg.MetaRepo, req.MetaTarget, report.TargetMeta)
+	if req.MetaTarget != "" && metaErr != nil {
+		return nil, metaErr
+	}
+
+	// Build items for every pin that diverges from its target.
+	for _, pin := range append(append([]Pin{}, report.GoPins...), report.MetaPins...) {
+		kind := pin.Kind
+		target := goTarget
+		if kind == PinMeta {
+			target = metaTarget
+		}
+		if target == "" {
+			continue
+		}
+		if SHAEquals(pin.SHA, target) {
+			continue // already aligned
+		}
+
+		headBranch := headBranchFor(kind, req.Branch)
+		item := SyncItem{
+			Repo:       pin.Service,
+			Branch:     req.Branch,
+			Kind:       kind,
+			Current:    pin.SHA,
+			Target:     target,
+			HeadBranch: headBranch,
+			Action:     ActionCreatePR,
+		}
+
+		hasBranch, err := e.gh.HasBranch(ctx, pin.Service, req.Branch)
+		if err != nil {
+			item.Action = ActionSkip
+			item.SkipReason = fmt.Sprintf("branch %s not available: %v", req.Branch, err)
+			plan.Items = append(plan.Items, item)
+			continue
+		}
+		if !hasBranch {
+			item.Action = ActionSkip
+			item.SkipReason = fmt.Sprintf("branch %s does not exist in %s", req.Branch, pin.Service)
+			plan.Items = append(plan.Items, item)
+			continue
+		}
+
+		existing, err := e.findOwnUpdatePR(ctx, pin.Service, headBranch)
+		if err != nil {
+			item.Action = ActionSkip
+			item.SkipReason = fmt.Sprintf("could not check existing PRs: %v", err)
+			plan.Items = append(plan.Items, item)
+			continue
+		}
+		if existing != nil {
+			item.Action = ActionUpdatePR
+		}
+
+		plan.Items = append(plan.Items, item)
+	}
+
+	return plan, nil
+}
+
+// findOwnUpdatePR looks up the open update PR that this tool can update:
+// with fork PRs on, only a PR from the user's own fork counts (the bot's
+// PRs in the upstream repo cannot be pushed to); otherwise any PR with the
+// head branch matches.
+func (e *Engine) findOwnUpdatePR(ctx context.Context, repo, headBranch string) (*ghserv.PRInfo, error) {
+	headOwner := ""
+	if e.cfg.ForkPRs {
+		if login, err := e.gh.UserLogin(ctx); err == nil {
+			headOwner = login
+		}
+		// Without a resolved login the lookup degrades to any-owner
+		// matching; PR creation will fail later with a clear auth error.
+	}
+	return e.gh.FindOpenPRByHead(ctx, repo, headBranch, headOwner)
+}
+
+// resolveTarget turns a user supplied target (SHA or branch name) or the
+// automatic target into a concrete commit SHA.
+func (e *Engine) resolveTarget(ctx context.Context, sourceRepo, target, autoTarget string) (string, error) {
+	target = strings.TrimSpace(target)
+	if target == "" {
+		return autoTarget, nil
+	}
+	if IsSHA(target) {
+		return strings.ToLower(target), nil
+	}
+	// Treat it as a branch name of the source repo.
+	sha, err := e.gh.BranchHead(ctx, sourceRepo, target)
+	if err != nil {
+		return "", fmt.Errorf("resolve target %q in %s/%s: %w", target, e.cfg.Org, sourceRepo, err)
+	}
+	return sha, nil
+}
+
+// headBranchFor returns the branch name used for update PRs, following the
+// convention of the automation bot.
+func headBranchFor(kind PinKind, branch string) string {
+	switch kind {
+	case PinGo:
+		return "dep/update-go-" + branch
+	case PinMeta:
+		return "dep/update-meta-" + branch
+	}
+	return "dep/update-" + string(kind) + "-" + branch
+}
+
+// ExecuteSync runs the plan. Every item is handled independently; a failing
+// item does not stop the rest.
+func (e *Engine) ExecuteSync(ctx context.Context, plan *SyncPlan, opts SyncOptions) ([]SyncResult, error) {
+	var results []SyncResult
+	for _, item := range plan.Actionable() {
+		if opts.DryRun {
+			opts.logf("[dry-run] would %s in %s (%s %s -> %s)",
+				actionVerb(item.Action), item.Repo, item.Kind, ShortSHA(item.Current), ShortSHA(item.Target))
+			results = append(results, SyncResult{Item: item, OK: true, Message: "dry run"})
+			continue
+		}
+
+		opts.logf("%s %s: %s %s -> %s", actionVerb(item.Action), item.Repo, item.Kind,
+			ShortSHA(item.Current), ShortSHA(item.Target))
+		res, err := e.executeItem(ctx, item, opts)
+		if err != nil {
+			opts.logf("  error: %v", err)
+			results = append(results, SyncResult{Item: item, OK: false, Message: err.Error()})
+			continue
+		}
+		if res.PRURL != "" {
+			opts.logf("  %s", res.PRURL)
+		}
+		results = append(results, res)
+	}
+	return results, nil
+}
+
+func actionVerb(action SyncAction) string {
+	switch action {
+	case ActionCreatePR:
+		return "create PR"
+	case ActionUpdatePR:
+		return "update PR branch"
+	default:
+		return "skip"
+	}
+}
+
+func (e *Engine) executeItem(ctx context.Context, item SyncItem, opts SyncOptions) (SyncResult, error) {
+	if _, err := exec.LookPath("git"); err != nil {
+		return SyncResult{}, fmt.Errorf("git is required for syncing: %w", err)
+	}
+
+	tmp, err := os.MkdirTemp("", "openslides-housekeeping-")
+	if err != nil {
+		return SyncResult{}, err
+	}
+	defer os.RemoveAll(tmp)
+
+	cloneDir := filepath.Join(tmp, item.Repo)
+	url := e.cfg.CloneURL(item.Repo)
+	opts.logf("  cloning %s@%s", item.Repo, item.Branch)
+	if _, err := runGit(ctx, tmp, opts, "clone", "--depth", "1", "--single-branch",
+		"--branch", item.Branch, url, cloneDir); err != nil {
+		return SyncResult{}, err
+	}
+
+	switch item.Kind {
+	case PinGo:
+		if err := e.updateGoPin(ctx, cloneDir, item, opts); err != nil {
+			return SyncResult{}, err
+		}
+	case PinMeta:
+		if err := e.updateMetaPin(ctx, cloneDir, item, opts); err != nil {
+			return SyncResult{}, err
+		}
+	default:
+		return SyncResult{}, fmt.Errorf("unknown pin kind %q", item.Kind)
+	}
+
+	// Nothing changed? Then the repo is already up to date.
+	clean, err := gitClean(ctx, cloneDir)
+	if err != nil {
+		return SyncResult{}, err
+	}
+	if clean {
+		opts.logf("  %s is already up to date, nothing to do", item.Repo)
+		return SyncResult{Item: item, OK: true, Message: "already up to date"}, nil
+	}
+
+	commitMsg := "Update openslides-go"
+	if item.Kind == PinMeta {
+		commitMsg = "Update meta repository"
+	}
+	if _, err := runGit(ctx, cloneDir, opts, "add", "-A"); err != nil {
+		return SyncResult{}, err
+	}
+	if _, err := runGit(ctx, cloneDir, opts, "commit", "-m", commitMsg); err != nil {
+		return SyncResult{}, fmt.Errorf("git commit: %w (is git user.name/user.email configured?)", err)
+	}
+
+	// Push target: the user's fork by default, so the PR is opened from
+	// fork:branch. Fall back to the upstream repo when fork PRs are off.
+	pushRemote := "origin"
+	pushURL := url
+	forkOwner := ""
+	prHead := item.HeadBranch
+	if e.cfg.ForkPRs {
+		opts.logf("  preparing fork for %s", item.Repo)
+		login, err := e.gh.EnsureFork(ctx, item.Repo, func(format string, args ...any) {
+			opts.logf("  "+format, args...)
+		})
+		if err != nil {
+			return SyncResult{}, err
+		}
+		forkOwner = login
+		pushURL = e.cfg.RepoURL(login, item.Repo)
+		pushRemote = "fork"
+		prHead = login + ":" + item.HeadBranch
+	}
+
+	opts.logf("  pushing %s to %s", item.HeadBranch, pushRemote)
+	if _, err := runGit(ctx, cloneDir, opts, "push", "--force", pushURL,
+		fmt.Sprintf("HEAD:refs/heads/%s", item.HeadBranch)); err != nil {
+		return SyncResult{}, err
+	}
+
+	res := SyncResult{Item: item, OK: true}
+	existing, err := e.gh.FindOpenPRByHead(ctx, item.Repo, item.HeadBranch, forkOwner)
+	if err != nil {
+		return res, fmt.Errorf("look up existing PR: %w", err)
+	}
+	if existing != nil {
+		body := fmt.Sprintf("Updated by `openslides-housekeeping`: %s pinned to [%s](%s).",
+			kindLabel(item.Kind), ShortSHA(item.Target), e.commitURL(e.sourceRepoFor(item.Kind), item.Target))
+		if err := e.gh.Comment(ctx, item.Repo, existing.Number, body); err != nil {
+			opts.logf("  warning: could not comment on PR: %v", err)
+		}
+		res.PRNumber = existing.Number
+		res.PRURL = existing.URL
+		res.Message = "existing PR updated"
+		return res, nil
+	}
+
+	title := fmt.Sprintf("Update %s (%s)", kindLabel(item.Kind), item.Branch)
+	body := fmt.Sprintf("Triggered by commit [%s](%s)\n\n_Automated by openslides-housekeeping._",
+		ShortSHA(item.Target), e.commitURL(e.sourceRepoFor(item.Kind), item.Target))
+	if opts.Verbose {
+		opts.logf("  creating PR %s/%s: %s -> %s", e.cfg.Org, item.Repo, prHead, item.Branch)
+	}
+	pr, err := e.gh.CreatePR(ctx, item.Repo, item.Branch, prHead, title, body)
+	if err != nil {
+		return res, fmt.Errorf("create PR: %w", err)
+	}
+	if err := e.gh.AddLabels(ctx, item.Repo, pr.Number, []string{"dependencies"}); err != nil {
+		opts.logf("  warning: could not add label: %v", err)
+	}
+	res.PRNumber = pr.Number
+	res.PRURL = pr.URL
+	res.Message = "PR created"
+	return res, nil
+}
+
+func (e *Engine) sourceRepoFor(kind PinKind) string {
+	if kind == PinMeta {
+		return e.cfg.MetaRepo
+	}
+	return e.cfg.GoRepo
+}
+
+func kindLabel(kind PinKind) string {
+	if kind == PinMeta {
+		return "meta repository"
+	}
+	return "openslides-go"
+}
+
+func (e *Engine) commitURL(repo, sha string) string {
+	return fmt.Sprintf("https://github.com/%s/%s/commit/%s", e.cfg.Org, repo, sha)
+}
+
+func (e *Engine) updateGoPin(ctx context.Context, dir string, item SyncItem, opts SyncOptions) error {
+	if _, err := exec.LookPath("go"); err != nil {
+		return fmt.Errorf("the go toolchain is required for openslides-go updates: %w", err)
+	}
+	if _, err := runCmd(ctx, dir, opts, "go", "get", e.cfg.GoModule+"@"+item.Target); err != nil {
+		return err
+	}
+	if _, err := runCmd(ctx, dir, opts, "go", "mod", "tidy"); err != nil {
+		return err
+	}
+	// Mirror the setup-action matrix of the openslides-go automation: only
+	// the autoupdate service regenerates on a go pin update.
+	if slices.Contains(e.cfg.GoGenerateRepos, item.Repo) {
+		if err := runGoGenerate(ctx, dir, opts); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (e *Engine) updateMetaPin(ctx context.Context, dir string, item SyncItem, opts SyncOptions) error {
+	// The meta submodule is not checked out (shallow clone without
+	// submodules); update the gitlink directly in the index.
+	out, err := runGit(ctx, dir, opts, "ls-files", "-s", e.cfg.MetaSubmodulePath)
+	if err != nil {
+		return fmt.Errorf("inspect meta submodule: %w", err)
+	}
+	if !strings.Contains(out, "160000") {
+		return fmt.Errorf("%s has no %s submodule gitlink", item.Repo, e.cfg.MetaSubmodulePath)
+	}
+	if _, err := runGit(ctx, dir, opts, "update-index", "--cacheinfo",
+		fmt.Sprintf("160000,%s,%s", item.Target, e.cfg.MetaSubmodulePath)); err != nil {
+		return err
+	}
+
+	// In openslides-go the generators read the meta submodule working tree,
+	// so check it out at the target commit and regenerate — exactly what
+	// the meta automation does via its setup action.
+	if item.Repo == e.cfg.GoRepo {
+		opts.logf("  checking out %s submodule at %s", e.cfg.MetaSubmodulePath, ShortSHA(item.Target))
+		if _, err := runGit(ctx, dir, opts, "submodule", "update", "--init", "--depth", "1",
+			e.cfg.MetaSubmodulePath); err != nil {
+			return fmt.Errorf("checkout %s submodule: %w", e.cfg.MetaSubmodulePath, err)
+		}
+		if err := runGoGenerate(ctx, dir, opts); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// runGoGenerate runs go generate ./... in the given directory.
+func runGoGenerate(ctx context.Context, dir string, opts SyncOptions) error {
+	if _, err := exec.LookPath("go"); err != nil {
+		return fmt.Errorf("the go toolchain is required for go generate: %w", err)
+	}
+	_, err := runCmd(ctx, dir, opts, "go", "generate", "./...")
+	return err
+}
+
+// commandEnv builds the environment for git/go subprocesses. The askpass
+// variables route SSH passphrase prompts to the running TUI (see
+// internal/askpass); outside the TUI the helper falls back to the terminal.
+func commandEnv() []string {
+	env := append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+	if script, err := askpass.EnsureHelperScript(); err == nil {
+		env = append(env,
+			"SSH_ASKPASS="+script,
+			// force makes ssh use the askpass program even without a
+			// controlling terminal (OpenSSH >= 8.4).
+			"SSH_ASKPASS_REQUIRE=force",
+		)
+		if os.Getenv("DISPLAY") == "" {
+			// Older ssh versions only use SSH_ASKPASS with a display.
+			env = append(env, "DISPLAY=:0")
+		}
+	}
+	return env
+}
+
+// lineSplitter forwards complete lines of a command's output to a log
+// function, buffering the trailing partial line.
+type lineSplitter struct {
+	logf    func(format string, args ...any)
+	partial []byte
+}
+
+func (w *lineSplitter) Write(p []byte) (int, error) {
+	w.partial = append(w.partial, p...)
+	for {
+		i := bytes.IndexByte(w.partial, '\n')
+		if i < 0 {
+			break
+		}
+		line := strings.TrimRight(string(w.partial[:i]), "\r")
+		w.partial = w.partial[i+1:]
+		if strings.TrimSpace(line) != "" {
+			w.logf("  | %s", line)
+		}
+	}
+	return len(p), nil
+}
+
+func (w *lineSplitter) flush() {
+	if len(w.partial) > 0 {
+		if line := strings.TrimSpace(string(w.partial)); line != "" {
+			w.logf("  | %s", line)
+		}
+		w.partial = nil
+	}
+}
+
+// runCmd runs a subprocess in dir, capturing its combined output. When
+// opts.Verbose is set, the command line and its output are streamed to the
+// progress log as they arrive.
+func runCmd(ctx context.Context, dir string, opts SyncOptions, name string, args ...string) (string, error) {
+	if opts.Verbose {
+		opts.logf("  $ %s %s", name, strings.Join(args, " "))
+	}
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Dir = dir
+	cmd.Env = commandEnv()
+	var buf bytes.Buffer
+	sink := &lineSplitter{logf: opts.logf}
+	if opts.Verbose {
+		cmd.Stdout = io.MultiWriter(&buf, sink)
+		cmd.Stderr = io.MultiWriter(&buf, sink)
+	} else {
+		cmd.Stdout = &buf
+		cmd.Stderr = &buf
+	}
+	err := cmd.Run()
+	sink.flush()
+	out := buf.String()
+	if err != nil {
+		return out, fmt.Errorf("%s %s: %w\n%s", name, strings.Join(args, " "), err, strings.TrimSpace(out))
+	}
+	return out, nil
+}
+
+// gitClean reports whether the working tree and index have no changes.
+func gitClean(ctx context.Context, dir string) (bool, error) {
+	cmd := exec.CommandContext(ctx, "git", "status", "--porcelain")
+	cmd.Dir = dir
+	cmd.Env = commandEnv()
+	out, err := cmd.Output()
+	if err != nil {
+		return false, fmt.Errorf("git status: %w", err)
+	}
+	return len(strings.TrimSpace(string(out))) == 0, nil
+}
+
+func runGit(ctx context.Context, dir string, opts SyncOptions, args ...string) (string, error) {
+	return runCmd(ctx, dir, opts, "git", args...)
+}

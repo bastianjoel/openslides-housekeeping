@@ -1,0 +1,162 @@
+package housekeeping
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/google/go-github/v93/github"
+
+	"github.com/OpenSlides/openslides-housekeeping/internal/config"
+	"github.com/OpenSlides/openslides-housekeeping/internal/ghserv"
+)
+
+// newTestEngine builds an Engine whose API client talks to handler. The
+// handler sees request paths without the /api/v3 prefix the go-github
+// client adds.
+func newTestEngine(t *testing.T, handler http.HandlerFunc) *Engine {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.URL.Path = strings.TrimPrefix(r.URL.Path, "/api/v3")
+		handler(w, r)
+	}))
+	t.Cleanup(srv.Close)
+
+	cfg := config.Default()
+	cfg.CacheDir = t.TempDir()
+	client, err := github.NewClient(github.WithEnterpriseURLs(srv.URL+"/", srv.URL+"/"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return NewEngine(ghserv.NewWithClient(cfg, client), cfg)
+}
+
+func writeJSON(w http.ResponseWriter, body string) {
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = w.Write([]byte(body))
+}
+
+// pr404 makes submodule discovery fail so the scan falls back to the main
+// repo only, keeping the test handlers small.
+func pr404(w http.ResponseWriter, r *http.Request) bool {
+	if strings.Contains(r.URL.Path, "/git/trees/") {
+		w.WriteHeader(http.StatusNotFound)
+		writeJSON(w, `{"message":"not found"}`)
+		return true
+	}
+	return false
+}
+
+func TestCollectPRsSnapshotRoundTrip(t *testing.T) {
+	eng := newTestEngine(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case pr404(w, r):
+		case r.URL.Path == "/repos/OpenSlides/OpenSlides/pulls":
+			writeJSON(w, `[
+			  {"number": 42, "title": "Update openslides-go (main)", "draft": false,
+			   "head": {"ref": "dep/update-go-main", "sha": "0123456789abcdef0123456789abcdef01234567",
+			            "user": {"login": "openslides-automation"}},
+			   "base": {"ref": "main"},
+			   "user": {"login": "openslides-automation", "type": "Bot"},
+			   "html_url": "https://github.com/OpenSlides/OpenSlides/pull/42"},
+			  {"number": 43, "title": "wip", "draft": true,
+			   "head": {"ref": "dep/update-go-main", "sha": "b"},
+			   "base": {"ref": "main"},
+			   "user": {"login": "someone"},
+			   "html_url": "https://github.com/OpenSlides/OpenSlides/pull/43"}
+			]`)
+		case strings.Contains(r.URL.Path, "/check-runs"):
+			writeJSON(w, `{"check_runs": [{"name": "test", "status": "completed", "conclusion": "success"}]}`)
+		case strings.Contains(r.URL.Path, "/commits/"):
+			writeJSON(w, `{"sha": "0123456789abcdef0123456789abcdef01234567",
+						  "commit": {"committer": {"name": "bot", "email": "b@x", "date": "2026-12-01T10:30:00Z"}}}`)
+		default:
+			t.Errorf("unexpected path %s", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+
+	entries, err := CollectUpdatePRs(context.Background(), eng, nil)
+	if err != nil {
+		t.Fatalf("CollectUpdatePRs: %v", err)
+	}
+	// The draft PR must be skipped.
+	if len(entries) != 1 {
+		t.Fatalf("got %d entries, want 1", len(entries))
+	}
+	if entries[0].Info.Number != 42 || entries[0].Info.HeadRef != "dep/update-go-main" {
+		t.Errorf("unexpected entry: %+v", entries[0].Info)
+	}
+	if entries[0].Checks == nil || entries[0].Checks.State != ghserv.CheckSuccess {
+		t.Errorf("unexpected checks: %+v", entries[0].Checks)
+	}
+	if entries[0].HeadAt.IsZero() || entries[0].HeadAt.Year() != 2026 {
+		t.Errorf("missing head commit date: %+v", entries[0].HeadAt)
+	}
+
+	cached, at := LoadCachedPRs(eng)
+	if at.IsZero() {
+		t.Fatal("snapshot time is zero")
+	}
+	if len(cached) != 1 {
+		t.Fatalf("cached %d entries, want 1", len(cached))
+	}
+	if cached[0].Info.Number != 42 || cached[0].Info.Title != entries[0].Info.Title {
+		t.Errorf("cached entry mismatch: %+v", cached[0].Info)
+	}
+	if cached[0].Checks == nil || cached[0].Checks.State != ghserv.CheckSuccess {
+		t.Errorf("cached checks mismatch: %+v", cached[0].Checks)
+	}
+	if !cached[0].HeadAt.Equal(entries[0].HeadAt) {
+		t.Errorf("cached head date %v, want %v", cached[0].HeadAt, entries[0].HeadAt)
+	}
+}
+
+func TestOpenUpdatePRsByBranch(t *testing.T) {
+	eng := newTestEngine(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case pr404(w, r):
+		case r.URL.Path == "/repos/OpenSlides/OpenSlides/pulls":
+			writeJSON(w, `[
+			  {"number": 42, "title": "Update openslides-go (main)",
+			   "head": {"ref": "dep/update-go-main", "sha": "a",
+			            "repo": {"name": "OpenSlides", "owner": {"login": "bastianjoel"}}},
+			   "base": {"ref": "main"},
+			   "user": {"login": "bastianjoel"},
+			   "html_url": "https://github.com/OpenSlides/OpenSlides/pull/42"},
+			  {"number": 7, "title": "Update meta repository (stable/4.3.x)",
+			   "head": {"ref": "dep/update-meta-stable/4.3.x", "sha": "b",
+			            "user": {"login": "openslides-automation"}},
+			   "base": {"ref": "stable/4.3.x"},
+			   "user": {"login": "openslides-automation", "type": "Bot"},
+			   "html_url": "https://github.com/OpenSlides/OpenSlides/pull/7"},
+			  {"number": 9, "title": "unrelated fix",
+			   "head": {"ref": "feature/something", "sha": "c"},
+			   "base": {"ref": "main"},
+			   "user": {"login": "someone"},
+			   "html_url": "https://github.com/OpenSlides/OpenSlides/pull/9"}
+			]`)
+		default:
+			t.Errorf("unexpected path %s", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+
+	index, err := OpenUpdatePRsByBranch(context.Background(), eng, nil)
+	if err != nil {
+		t.Fatalf("OpenUpdatePRsByBranch: %v", err)
+	}
+	if len(index) != 2 {
+		t.Fatalf("got branches %v, want main and stable/4.3.x", index)
+	}
+	goPRs := index["main"]
+	if len(goPRs) != 1 || goPRs[0].Kind != PinGo || goPRs[0].Number != 42 || goPRs[0].HeadOwner != "bastianjoel" {
+		t.Errorf("unexpected go index entry: %+v", goPRs)
+	}
+	metaPRs := index["stable/4.3.x"]
+	if len(metaPRs) != 1 || metaPRs[0].Kind != PinMeta || metaPRs[0].Number != 7 {
+		t.Errorf("unexpected meta index entry: %+v", metaPRs)
+	}
+}

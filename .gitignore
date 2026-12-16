@@ -1,0 +1,6 @@
+# compiled binary
+/openslides-housekeeping
+osh
+
+# local tooling / scratch files
+*.log

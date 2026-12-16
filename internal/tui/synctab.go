@@ -1,0 +1,353 @@
+package tui
+
+import (
+	"context"
+	"fmt"
+	"strings"
+
+	"github.com/charmbracelet/bubbletea"
+
+	"github.com/OpenSlides/openslides-housekeeping/internal/housekeeping"
+)
+
+type syncTab struct {
+	ui *UI
+
+	branchInput string
+	goInput     string
+	metaInput   string
+	focus       int // 0: branch, 1: go target, 2: meta target
+	insert      bool
+	dryRun      bool
+
+	planLoading bool
+	plan        *housekeeping.SyncPlan
+	planErr     string
+
+	running bool
+	logs    []string
+	results []housekeeping.SyncResult
+}
+
+func newSyncTab(ui *UI) *syncTab {
+	return &syncTab{ui: ui}
+}
+
+type syncPlanMsg struct {
+	plan *housekeeping.SyncPlan
+	err  error
+}
+
+type syncLogMsg string
+
+type syncDoneMsg struct {
+	results []housekeeping.SyncResult
+	err     error
+}
+
+func (t *syncTab) Name() string { return "Sync" }
+
+func (t *syncTab) Help() string {
+	if t.insert {
+		return "type: edit · tab/enter: next field · esc: done"
+	}
+	return "i: edit · j/k: field · p: plan · x: execute · d: dry-run · v: verbose(" + onOff(t.ui.Cfg.Verbose) + ")"
+}
+
+func (t *syncTab) InterceptsKeys() bool { return t.insert }
+
+func (t *syncTab) ConsumesEsc() bool { return false }
+
+func (t *syncTab) InfoLabel() string { return "" }
+
+func (t *syncTab) SpinnerActive() bool { return t.planLoading || t.running }
+
+func (t *syncTab) Init() tea.Cmd { return nil }
+
+func (t *syncTab) OnEnter() tea.Cmd { return nil }
+
+// SetBranch prefills the branch field (used when switching from Alignment).
+func (t *syncTab) SetBranch(branch string) {
+	if branch != "" {
+		t.branchInput = branch
+	}
+}
+
+func (t *syncTab) request() housekeeping.SyncRequest {
+	return housekeeping.SyncRequest{
+		Branch:     strings.TrimSpace(t.branchInput),
+		GoTarget:   strings.TrimSpace(t.goInput),
+		MetaTarget: strings.TrimSpace(t.metaInput),
+	}
+}
+
+func (t *syncTab) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch msg := msg.(type) {
+	case syncPlanMsg:
+		t.planLoading = false
+		if msg.err != nil {
+			t.plan = nil
+			t.planErr = msg.err.Error()
+			t.ui.SetStatus("plan failed: "+msg.err.Error(), true)
+			return nil, nil
+		}
+		t.plan = msg.plan
+		t.planErr = ""
+		t.results = nil
+		t.logs = nil
+		t.ui.SetStatus(fmt.Sprintf("plan for %s: %d actionable item(s) of %d",
+			msg.plan.Branch, len(msg.plan.Actionable()), len(msg.plan.Items)), false)
+		return nil, nil
+
+	case syncLogMsg:
+		t.logs = append(t.logs, string(msg))
+		return nil, nil
+
+	case syncDoneMsg:
+		t.running = false
+		if msg.err != nil {
+			t.ui.SetStatus("sync failed: "+msg.err.Error(), true)
+			return nil, nil
+		}
+		t.results = msg.results
+		ok := 0
+		for _, r := range msg.results {
+			if r.OK {
+				ok++
+			}
+		}
+		t.ui.SetStatus(fmt.Sprintf("sync done: %d/%d ok", ok, len(msg.results)), false)
+		return nil, nil
+
+	case tea.KeyMsg:
+		if t.insert {
+			return t.updateInsert(msg)
+		}
+		switch msg.String() {
+		case "j", "down", "tab":
+			if t.focus < 2 {
+				t.focus++
+			}
+			return nil, nil
+		case "k", "up", "shift+tab":
+			if t.focus > 0 {
+				t.focus--
+			}
+			return nil, nil
+		case "i", "enter":
+			t.insert = true
+			return nil, nil
+		case "d":
+			t.dryRun = !t.dryRun
+			t.ui.SetStatus("dry-run "+onOff(t.dryRun), false)
+			return nil, nil
+		case "v":
+			t.ui.Cfg.Verbose = !t.ui.Cfg.Verbose
+			t.ui.SetStatus("verbose logging "+onOff(t.ui.Cfg.Verbose), false)
+			return nil, nil
+		case "p":
+			if t.planLoading || t.running {
+				return nil, nil
+			}
+			t.planLoading = true
+			req := t.request()
+			eng := t.ui.Eng
+			return nil, func() tea.Msg {
+				plan, err := eng.PlanSync(context.Background(), req, nil)
+				return syncPlanMsg{plan: plan, err: err}
+			}
+		case "x":
+			t.requestExecute()
+			return nil, nil
+		}
+	}
+	return nil, nil
+}
+
+func (t *syncTab) requestExecute() {
+	if t.plan == nil {
+		t.ui.SetStatus("create a plan first (p)", true)
+		return
+	}
+	if t.planLoading || t.running {
+		return
+	}
+	req := t.request()
+	plan := t.plan
+	eng := t.ui.Eng
+	dry := t.dryRun
+	actionable := len(plan.Actionable())
+	t.ui.Confirm(
+		fmt.Sprintf("%s branch %s (%d actionable of %d items, dry-run=%s)?",
+			map[bool]string{true: "Dry-run sync", false: "Execute sync"}[dry],
+			req.Branch, actionable, len(plan.Items), onOff(dry)),
+		func() tea.Msg {
+			logs := make(chan string, 256)
+			go func() {
+				results, err := eng.ExecuteSync(context.Background(), plan, housekeeping.SyncOptions{
+					DryRun:  dry,
+					Verbose: t.ui.Cfg.Verbose,
+					Progress: func(format string, args ...any) {
+						logs <- fmt.Sprintf(format, args...)
+					},
+				})
+				close(logs)
+				t.ui.Send(syncDoneMsg{results: results, err: err})
+			}()
+			// Pump the log channel as a one-shot command stream: each read
+			// schedules itself, so logs arrive incrementally without blocking.
+			var pump func() tea.Msg
+			pump = func() tea.Msg {
+				line, ok := <-logs
+				if !ok {
+					return nil
+				}
+				t.ui.Send(func() tea.Msg { return syncLogMsg(line) })
+				return pump()
+			}
+			return pump()
+		},
+		nil,
+	)
+}
+
+func (t *syncTab) updateInsert(key tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch key.String() {
+	case "esc":
+		t.insert = false
+		return nil, nil
+	case "tab", "enter":
+		if t.focus < 2 {
+			t.focus++
+		} else {
+			t.insert = false
+		}
+		return nil, nil
+	case "backspace":
+		t.mutateFocused(func(s string) string {
+			r := []rune(s)
+			if len(r) > 0 {
+				r = r[:len(r)-1]
+			}
+			return string(r)
+		})
+		return nil, nil
+	default:
+		if len(key.Runes) > 0 {
+			ch := string(key.Runes)
+			t.mutateFocused(func(s string) string { return s + ch })
+		}
+		return nil, nil
+	}
+}
+
+func (t *syncTab) mutateFocused(fn func(string) string) {
+	switch t.focus {
+	case 0:
+		t.branchInput = fn(t.branchInput)
+	case 1:
+		t.goInput = fn(t.goInput)
+	case 2:
+		t.metaInput = fn(t.metaInput)
+	}
+}
+
+func (t *syncTab) View(width, height int) string {
+	var b strings.Builder
+
+	// Form.
+	fields := []struct {
+		label string
+		value string
+	}{
+		{"branch", t.branchInput},
+		{"go target", t.goInput},
+		{"meta target", t.metaInput},
+	}
+	for i, f := range fields {
+		marker := "  "
+		if i == t.focus {
+			marker = styleCursor.Render("▸ ")
+		}
+		label := styleDim.Render(cell(f.label+":", 12))
+		value := cell(f.value, 44)
+		if i == t.focus {
+			shown := f.value
+			if t.insert {
+				shown += "▏"
+			}
+			value = styleAccent.Render(shown)
+		}
+		b.WriteString(marker + label + " " + value + "\n")
+	}
+	b.WriteString(styleDim.Render("  empty targets are resolved automatically") + "\n\n")
+
+	// Plan.
+	if t.planLoading {
+		b.WriteString(styleWarn.Render(" computing plan…") + "\n")
+	} else if t.planErr != "" {
+		b.WriteString(styleErr.Render(" plan error: "+t.planErr) + "\n\n")
+	} else if t.plan != nil {
+		b.WriteString(styleHeaderCell.Render(" PLAN") + "\n")
+		for _, item := range t.plan.Items {
+			var icon string
+			switch item.Action {
+			case housekeeping.ActionCreatePR:
+				icon = styleAccent.Render("→")
+			case housekeeping.ActionUpdatePR:
+				icon = styleAccent.Render("↻")
+			default:
+				icon = styleDim.Render("=")
+			}
+			line := fmt.Sprintf("%s %s -> %s (%s)",
+				housekeeping.ShortSHA(item.Current), housekeeping.ShortSHA(item.Target),
+				string(item.Kind), item.HeadBranch)
+			if item.Action == housekeeping.ActionSkip {
+				line = styleDim.Render(line + "  – " + item.SkipReason)
+			}
+			b.WriteString("  " + icon + " " + cell(item.Repo, 26) + " " + line + "\n")
+		}
+		b.WriteString("\n")
+	}
+
+	// Results / logs.
+	if len(t.results) > 0 {
+		b.WriteString(styleHeaderCell.Render(" RESULTS") + "\n")
+		for _, r := range t.results {
+			var line string
+			switch {
+			case !r.OK:
+				line = styleErr.Render("✘ " + r.Message)
+			case r.PRURL != "":
+				line = styleOK.Render("✔ "+r.Message+" ") + styleDim.Render(r.PRURL)
+			default:
+				line = styleOK.Render("✔ " + r.Message)
+			}
+			b.WriteString("  " + cell(r.Item.Repo, 26) + " " + line + "\n")
+		}
+	} else if len(t.logs) > 0 {
+		b.WriteString(styleHeaderCell.Render(" LOG") + "\n")
+		room := height - strings.Count(b.String(), "\n") - 2
+		if room < 1 {
+			room = 1
+		}
+		if room > len(t.logs) {
+			room = len(t.logs)
+		}
+		for _, line := range t.logs[len(t.logs)-room:] {
+			b.WriteString(styleDim.Render("  "+line) + "\n")
+		}
+	}
+
+	for strings.Count(b.String(), "\n") < height {
+		b.WriteString("\n")
+	}
+	return b.String()
+}
+
+func onOff(b bool) string {
+	if b {
+		return "on"
+	}
+	return "off"
+}
