@@ -58,7 +58,9 @@ type BranchReport struct {
 	MetaAligned bool
 	Issues      []string
 	// Warnings are non blocking observations, e.g. the meta pin of
-	// openslides-go itself lagging behind while all services agree.
+	// openslides-go itself lagging behind while all services agree, or a
+	// branch missing in the main repo or one service repo (feature
+	// branches only need to exist where they are touched).
 	Warnings []string
 }
 
@@ -222,7 +224,10 @@ func (e *Engine) Report(ctx context.Context, branch string) (*BranchReport, erro
 		return nil, err
 	}
 	if !mainHasBranch {
-		report.Issues = append(report.Issues, fmt.Sprintf(
+		// Feature branches only need to exist in the repos they touch:
+		// a missing branch in the main repo (or a service repo below)
+		// is normal and only a warning.
+		report.Warnings = append(report.Warnings, fmt.Sprintf(
 			"branch %s does not exist in %s; comparing the feature branches of the service repos only",
 			branch, e.cfg.MainRepo))
 	}
@@ -285,7 +290,9 @@ func (e *Engine) Report(ctx context.Context, branch string) (*BranchReport, erro
 		case errors.Is(heads[i].err, ghserv.ErrNotFound) && mainHasBranch:
 			toInspect = append(toInspect, inspect{path: path, ref: subs[path]})
 		case errors.Is(heads[i].err, ghserv.ErrNotFound):
-			report.Issues = append(report.Issues, fmt.Sprintf("%s: branch %s does not exist", repo, branch))
+			// No gitlink fallback without the branch in the main repo:
+			// the repo simply takes part without pins, not an issue.
+			report.Warnings = append(report.Warnings, fmt.Sprintf("%s: branch %s does not exist", repo, branch))
 		default:
 			report.Issues = append(report.Issues, fmt.Sprintf("%s: %v", repo, heads[i].err))
 		}

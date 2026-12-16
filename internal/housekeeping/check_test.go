@@ -119,6 +119,8 @@ func TestReportGoBranchHeadIsTarget(t *testing.T) {
 // TestReportFallsBackToMajorityWithoutBranch keeps the old behaviour for the
 // case no reference exists at all: neither the main repo nor the go library
 // carries the branch, so the majority pin is the only available target.
+// Missing branches are expected for feature branches: they must warn, not
+// fail the branch.
 func TestReportFallsBackToMajorityWithoutBranch(t *testing.T) {
 	eng := newVoteFeatureEngine(t, false)
 
@@ -137,6 +139,25 @@ func TestReportFallsBackToMajorityWithoutBranch(t *testing.T) {
 		if strings.Contains(issue, "do not match head of") {
 			t.Errorf("unexpected mismatch issue %q", issue)
 		}
+		if strings.Contains(issue, "does not exist") {
+			t.Errorf("missing branch must not be an issue, got %q", issue)
+		}
+	}
+
+	warned := map[string]bool{}
+	for _, warning := range report.Warnings {
+		if strings.Contains(warning, "does not exist in "+eng.cfg.MainRepo+";") {
+			warned["main"] = true
+		}
+		if strings.Contains(warning, eng.cfg.GoRepo+": branch feature/vote does not exist") {
+			warned["go"] = true
+		}
+	}
+	if !warned["main"] || !warned["go"] {
+		t.Errorf("missing branches must be warnings, got %v", report.Warnings)
+	}
+	if !report.OK() {
+		t.Errorf("aligned pins must not be marked ✗ because branches are missing, issues: %v", report.Issues)
 	}
 }
 
