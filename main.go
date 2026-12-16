@@ -35,6 +35,12 @@ var version = "dev"
 type appCtx struct{ Ctx context.Context }
 
 func main() {
+	if code := run(os.Args[1:]); code != 0 {
+		os.Exit(code)
+	}
+}
+
+func run(args []string) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 
@@ -48,18 +54,21 @@ func main() {
 	)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
-		os.Exit(1)
+		return 1
 	}
-	if pctx, err := parser.Parse(os.Args[1:]); err != nil {
+	pctx, err := parser.Parse(args)
+	if err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
-		os.Exit(1)
-	} else if err := pctx.Run(); err != nil {
+		return 1
+	}
+	if err := pctx.Run(); err != nil {
 		if strings.Contains(err.Error(), "interrupt") {
-			os.Exit(130)
+			return 130
 		}
 		fmt.Fprintln(os.Stderr, "error:", err)
-		os.Exit(1)
+		return 1
 	}
+	return 0
 }
 
 // CLI is the kong command tree.
@@ -234,50 +243,14 @@ func (c mergeCmd) Run(ac appCtx, cli *CLI) error {
 	if err != nil {
 		return err
 	}
-
-	var targets []housekeeping.PRWithChecks
-	if c.All {
-		entries, err := housekeeping.CollectUpdatePRs(ctx, eng, nil)
-		if err != nil {
-			return err
-		}
-		targets = append(targets, entries...)
-	}
-	for _, ref := range c.PRs {
-		repo, number, err := housekeeping.ParsePRRef(ref)
-		if err != nil {
-			return err
-		}
-		info, err := eng.GitHub().PRByNumber(ctx, repo, number)
-		if err != nil {
-			return err
-		}
-		summary, err := eng.GitHub().CheckSummaryFor(ctx, repo, info.HeadSHA, info.BaseRef)
-		if err != nil {
-			return err
-		}
-		targets = append(targets, housekeeping.PRWithChecks{Info: *info, Checks: summary})
+	targets, err := c.collectTargets(ctx, eng)
+	if err != nil {
+		return err
 	}
 	if len(targets) == 0 {
 		return fmt.Errorf("no PRs selected; pass repo#number arguments or --all")
 	}
-
-	mergeable := []housekeeping.PRWithChecks{}
-	for _, t := range targets {
-		reason, ok := housekeeping.MergeBlocker(t)
-		if ok {
-			mergeable = append(mergeable, t)
-			continue
-		}
-		if c.IgnoreChecks {
-			fmt.Printf("%s/%s#%d: blocked (%s), merging anyway due to --ignore-checks\n",
-				eng.GitHub().Cfg().Org, t.Info.Repo, t.Info.Number, reason)
-			mergeable = append(mergeable, t)
-			continue
-		}
-		fmt.Printf("%s/%s#%d: skipped: %s\n",
-			eng.GitHub().Cfg().Org, t.Info.Repo, t.Info.Number, reason)
-	}
+	mergeable := c.filterMergeable(eng.GitHub().Cfg().Org, targets)
 	if len(mergeable) == 0 {
 		fmt.Println("nothing to merge")
 		return nil
@@ -287,28 +260,79 @@ func (c mergeCmd) Run(ac appCtx, cli *CLI) error {
 	for _, t := range mergeable {
 		fmt.Printf("  %s/%s#%d  %s\n", eng.GitHub().Cfg().Org, t.Info.Repo, t.Info.Number, t.Info.Title)
 	}
-	if !c.Yes {
-		fmt.Print("Merge these PRs? [y/N] ")
-		var answer string
-		_, _ = fmt.Scanln(&answer)
-		if !strings.EqualFold(strings.TrimSpace(answer), "y") {
-			fmt.Println("aborted")
-			return nil
+	if !c.Yes && !confirmCLI("Merge these PRs? [y/N] ") {
+		fmt.Println("aborted")
+		return nil
+	}
+	mergeTargets(ctx, eng, c.Method, mergeable)
+	return nil
+}
+
+func (c mergeCmd) collectTargets(ctx context.Context, eng *housekeeping.Engine) ([]housekeeping.PRWithChecks, error) {
+	var targets []housekeeping.PRWithChecks
+	if c.All {
+		entries, err := housekeeping.CollectUpdatePRs(ctx, eng, nil)
+		if err != nil {
+			return nil, err
+		}
+		targets = append(targets, entries...)
+	}
+	for _, ref := range c.PRs {
+		repo, number, err := housekeeping.ParsePRRef(ref)
+		if err != nil {
+			return nil, err
+		}
+		info, err := eng.GitHub().PRByNumber(ctx, repo, number)
+		if err != nil {
+			return nil, err
+		}
+		summary, err := eng.GitHub().CheckSummaryFor(ctx, repo, info.HeadSHA, info.BaseRef)
+		if err != nil {
+			return nil, err
+		}
+		targets = append(targets, housekeeping.PRWithChecks{Info: *info, Checks: summary})
+	}
+	return targets, nil
+}
+
+func (c mergeCmd) filterMergeable(org string, targets []housekeeping.PRWithChecks) []housekeeping.PRWithChecks {
+	var mergeable []housekeeping.PRWithChecks
+	for _, t := range targets {
+		reason, ok := housekeeping.MergeBlocker(t)
+		switch {
+		case ok:
+			mergeable = append(mergeable, t)
+		case c.IgnoreChecks:
+			fmt.Printf("%s/%s#%d: blocked (%s), merging anyway due to --ignore-checks\n",
+				org, t.Info.Repo, t.Info.Number, reason)
+			mergeable = append(mergeable, t)
+		default:
+			fmt.Printf("%s/%s#%d: skipped: %s\n", org, t.Info.Repo, t.Info.Number, reason)
 		}
 	}
+	return mergeable
+}
 
+func mergeTargets(ctx context.Context, eng *housekeeping.Engine, method string, mergeable []housekeeping.PRWithChecks) {
+	org := eng.GitHub().Cfg().Org
 	for _, t := range mergeable {
-		sha, err := eng.GitHub().MergePR(ctx, t.Info, ghserv.MergeOptions{Method: c.Method, SHA: t.Info.HeadSHA})
+		sha, err := eng.GitHub().MergePR(ctx, t.Info, ghserv.MergeOptions{Method: method, SHA: t.Info.HeadSHA})
 		if err != nil {
-			fmt.Printf("  %s/%s#%d: FAILED: %v\n", eng.GitHub().Cfg().Org, t.Info.Repo, t.Info.Number, err)
+			fmt.Printf("  %s/%s#%d: FAILED: %v\n", org, t.Info.Repo, t.Info.Number, err)
 			continue
 		}
-		fmt.Printf("  %s/%s#%d: merged (%s)\n", eng.GitHub().Cfg().Org, t.Info.Repo, t.Info.Number, shortSHA(sha))
+		fmt.Printf("  %s/%s#%d: merged (%s)\n", org, t.Info.Repo, t.Info.Number, shortSHA(sha))
 		eng.CleanupMergedBranch(ctx, t.Info, func(format string, args ...any) {
 			fmt.Printf(format+"\n", args...)
 		})
 	}
-	return nil
+}
+
+func confirmCLI(prompt string) bool {
+	fmt.Print(prompt)
+	var answer string
+	_, _ = fmt.Scanln(&answer)
+	return strings.EqualFold(strings.TrimSpace(answer), "y")
 }
 
 func shortSHA(sha string) string {
@@ -358,14 +382,9 @@ func (c syncCmd) Run(ac appCtx, cli *CLI) error {
 	if c.DryRun {
 		return nil
 	}
-	if !c.Yes {
-		fmt.Print("\nExecute this plan? [y/N] ")
-		var answer string
-		_, _ = fmt.Scanln(&answer)
-		if !strings.EqualFold(strings.TrimSpace(answer), "y") {
-			fmt.Println("aborted")
-			return nil
-		}
+	if !c.Yes && !confirmCLI("\nExecute this plan? [y/N] ") {
+		fmt.Println("aborted")
+		return nil
 	}
 
 	results, err := eng.ExecuteSync(ctx, plan, housekeeping.SyncOptions{
@@ -375,6 +394,10 @@ func (c syncCmd) Run(ac appCtx, cli *CLI) error {
 	if err != nil {
 		return err
 	}
+	return reportSyncResults(results)
+}
+
+func reportSyncResults(results []housekeeping.SyncResult) error {
 	fmt.Println("\nResults:")
 	failed := 0
 	for _, r := range results {
@@ -425,7 +448,7 @@ type cacheCmd struct {
 	Clear bool `help:"Delete all cached entries."`
 }
 
-func (c cacheCmd) Run(ac appCtx, cli *CLI) error {
+func (c cacheCmd) Run(cli *CLI) error {
 	cfg := cli.config()
 	store := cache.New(cfg.CacheDir, !cfg.NoCache)
 

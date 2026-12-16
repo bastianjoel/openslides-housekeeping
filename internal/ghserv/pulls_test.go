@@ -104,90 +104,81 @@ func checkRunsHandler(t *testing.T, checksBody, protection string) http.HandlerF
 
 const requiredProtection = `{"required_status_checks": {"contexts": ["ci / test"]}}`
 
+type checkSummaryCase struct {
+	name       string
+	checks     string
+	protection string
+	wantState  CheckState
+	wantFail   int
+	wantPend   int
+}
+
 func TestCheckSummaryRequiredChecks(t *testing.T) {
-	cases := []struct {
-		name       string
-		checks     string
-		protection string
-		wantState  CheckState
-		wantFail   int
-		wantPend   int
-	}{
+	cases := []checkSummaryCase{
 		{
-			name: "required failure blocks",
-			checks: `{"check_runs": [
-			  {"name": "ci / test", "status": "completed", "conclusion": "failure"},
-			  {"name": "lint / golangci", "status": "completed", "conclusion": "success"}
-			]}`,
+			name:       "required failure blocks",
+			checks:     `{"check_runs": [{"name": "ci / test", "status": "completed", "conclusion": "failure"}, {"name": "lint / golangci", "status": "completed", "conclusion": "success"}]}`,
 			protection: requiredProtection,
 			wantState:  CheckFailure,
 			wantFail:   1,
 		},
 		{
-			name: "optional failure does not block",
-			checks: `{"check_runs": [
-			  {"name": "ci / test", "status": "completed", "conclusion": "success"},
-			  {"name": "lint / golangci", "status": "completed", "conclusion": "failure"}
-			]}`,
+			name:       "optional failure does not block",
+			checks:     `{"check_runs": [{"name": "ci / test", "status": "completed", "conclusion": "success"}, {"name": "lint / golangci", "status": "completed", "conclusion": "failure"}]}`,
 			protection: requiredProtection,
 			wantState:  CheckSuccess,
 		},
 		{
-			name: "optional pending does not block",
-			checks: `{"check_runs": [
-			  {"name": "ci / test", "status": "completed", "conclusion": "success"},
-			  {"name": "lint / golangci", "status": "in_progress", "conclusion": ""}
-			]}`,
+			name:       "optional pending does not block",
+			checks:     `{"check_runs": [{"name": "ci / test", "status": "completed", "conclusion": "success"}, {"name": "lint / golangci", "status": "in_progress", "conclusion": ""}]}`,
 			protection: requiredProtection,
 			wantState:  CheckSuccess,
-			wantPend:   0,
 		},
 		{
-			name: "missing required check blocks",
-			checks: `{"check_runs": [
-			  {"name": "lint / golangci", "status": "completed", "conclusion": "success"}
-			]}`,
+			name:       "missing required check blocks",
+			checks:     `{"check_runs": [{"name": "lint / golangci", "status": "completed", "conclusion": "success"}]}`,
 			protection: requiredProtection,
 			wantState:  CheckPending,
 			wantPend:   1,
 		},
 		{
-			name: "unreadable protection keeps every check blocking",
-			checks: `{"check_runs": [
-			  {"name": "ci / test", "status": "completed", "conclusion": "success"},
-			  {"name": "lint / golangci", "status": "completed", "conclusion": "failure"}
-			]}`,
+			name:       "unreadable protection keeps every check blocking",
+			checks:     `{"check_runs": [{"name": "ci / test", "status": "completed", "conclusion": "success"}, {"name": "lint / golangci", "status": "completed", "conclusion": "failure"}]}`,
 			protection: "",
 			wantState:  CheckFailure,
-			wantFail:   0,
 		},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			s := newTestService(t, checkRunsHandler(t, c.checks, c.protection))
-			summary, err := s.CheckSummaryFor(context.Background(), "openslides-go", "sha", "main")
-			if err != nil {
-				t.Fatalf("CheckSummaryFor: %v", err)
-			}
-			if summary.State != c.wantState {
-				t.Errorf("state = %q, want %q (summary %+v)", summary.State, c.wantState, summary)
-			}
-			if c.protection == "" {
-				if summary.Required {
-					t.Errorf("Required = true for an unreadable protection")
-				}
-				return
-			}
-			if !summary.Required {
-				t.Fatalf("Required = false, want true")
-			}
-			if summary.RequiredFailed != c.wantFail {
-				t.Errorf("RequiredFailed = %d, want %d", summary.RequiredFailed, c.wantFail)
-			}
-			if summary.RequiredPending != c.wantPend {
-				t.Errorf("RequiredPending = %d, want %d", summary.RequiredPending, c.wantPend)
-			}
+			assertCheckSummaryCase(t, c)
 		})
+	}
+}
+
+func assertCheckSummaryCase(t *testing.T, c checkSummaryCase) {
+	t.Helper()
+	s := newTestService(t, checkRunsHandler(t, c.checks, c.protection))
+	summary, err := s.CheckSummaryFor(context.Background(), "openslides-go", "sha", "main")
+	if err != nil {
+		t.Fatalf("CheckSummaryFor: %v", err)
+	}
+	if summary.State != c.wantState {
+		t.Errorf("state = %q, want %q (summary %+v)", summary.State, c.wantState, summary)
+	}
+	if c.protection == "" {
+		if summary.Required {
+			t.Errorf("Required = true for an unreadable protection")
+		}
+		return
+	}
+	if !summary.Required {
+		t.Fatalf("Required = false, want true")
+	}
+	if summary.RequiredFailed != c.wantFail {
+		t.Errorf("RequiredFailed = %d, want %d", summary.RequiredFailed, c.wantFail)
+	}
+	if summary.RequiredPending != c.wantPend {
+		t.Errorf("RequiredPending = %d, want %d", summary.RequiredPending, c.wantPend)
 	}
 }
 

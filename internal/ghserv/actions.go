@@ -29,35 +29,33 @@ func (r WorkflowRun) Failed() bool {
 // Pull request workflow runs are reported by the base repository, so repo
 // is the repository the PR targets (the head SHA may live in a fork).
 func (s *Service) WorkflowRunsFor(ctx context.Context, repo, sha string) ([]WorkflowRun, error) {
-	var out []WorkflowRun
-	opts := &github.ListWorkflowRunsOptions{HeadSHA: sha, PerPage: 100}
-	for {
-		runs, resp, err := s.client.Actions.ListRepositoryWorkflowRuns(ctx, s.cfg.Org, repo, opts)
-		if err != nil {
-			return nil, handleResponse(resp, err, fmt.Sprintf("workflow runs of %s/%s@%s", s.cfg.Org, repo, short(sha)))
-		}
-		for _, run := range runs.GetWorkflowRuns() {
-			out = append(out, WorkflowRun{
-				ID:         run.GetID(),
-				Name:       run.GetName(),
-				Status:     run.GetStatus(),
-				Conclusion: run.GetConclusion(),
-				HTMLURL:    run.GetHTMLURL(),
-			})
-		}
-		if resp.NextPage == 0 {
-			break
-		}
-		opts.Page = resp.NextPage
-	}
-	return out, nil
+	return paginate(fmt.Sprintf("workflow runs of %s/%s@%s", s.cfg.Org, repo, short(sha)),
+		func(page int) ([]WorkflowRun, *github.Response, error) {
+			opts := &github.ListWorkflowRunsOptions{
+				HeadSHA: sha,
+				Page:    page,
+				PerPage: 100,
+			}
+			runs, resp, err := s.client.Actions.ListRepositoryWorkflowRuns(ctx, s.cfg.Org, repo, opts)
+			if err != nil {
+				return nil, resp, err
+			}
+			batch := make([]WorkflowRun, 0, len(runs.GetWorkflowRuns()))
+			for _, run := range runs.GetWorkflowRuns() {
+				batch = append(batch, WorkflowRun{
+					ID:         run.GetID(),
+					Name:       run.GetName(),
+					Status:     run.GetStatus(),
+					Conclusion: run.GetConclusion(),
+					HTMLURL:    run.GetHTMLURL(),
+				})
+			}
+			return batch, resp, nil
+		})
 }
 
 // RerunFailedJobs re-runs the failed jobs of a workflow run.
 func (s *Service) RerunFailedJobs(ctx context.Context, repo string, runID int64) error {
-	resp, err := s.client.Actions.RerunFailedJobsByID(ctx, s.cfg.Org, repo, runID)
-	if err != nil {
-		return handleResponse(resp, err, fmt.Sprintf("rerun of %s/%s run %d", s.cfg.Org, repo, runID))
-	}
-	return nil
+	_, err := s.client.Actions.RerunFailedJobsByID(ctx, s.cfg.Org, repo, runID)
+	return handleResponse(err, fmt.Sprintf("rerun of %s/%s run %d", s.cfg.Org, repo, runID))
 }

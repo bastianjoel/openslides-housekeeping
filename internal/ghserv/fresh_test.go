@@ -177,17 +177,15 @@ func TestFreshSweepSharesConcurrentFetches(t *testing.T) {
 	// One sweep, eight concurrent readers: a single fetch per resource …
 	sweep := FreshCtx(context.Background())
 	var wg sync.WaitGroup
-	for i := 0; i < 8; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+	for range 8 {
+		wg.Go(func() {
 			if sha, err := s.BranchHead(sweep, "openslides-cli", "feature/vote"); err != nil || sha != head {
 				t.Errorf("BranchHead = %q, %v", sha, err)
 			}
 			if _, err := s.Tree(sweep, "openslides-cli", "feature/vote"); err != nil {
 				t.Errorf("Tree: %v", err)
 			}
-		}()
+		})
 	}
 	wg.Wait()
 	if branchHits.Load() != 1 {

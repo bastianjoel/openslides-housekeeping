@@ -72,17 +72,15 @@ func TestStoreConcurrentPutSameKey(t *testing.T) {
 	const workers = 16
 	const iters = 20
 	var wg sync.WaitGroup
-	for w := 0; w < workers; w++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for i := 0; i < iters; i++ {
+	for range workers {
+		wg.Go(func() {
+			for range iters {
 				s.Put("shared/key", []byte("0123456789abcdef"))
 				if got, ok := s.Get("shared/key", time.Hour); ok && string(got) != "0123456789abcdef" {
 					t.Errorf("corrupted value read: %q", got)
 				}
 			}
-		}()
+		})
 	}
 	wg.Wait()
 }

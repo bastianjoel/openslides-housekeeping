@@ -163,7 +163,6 @@ func TestAlignActionGuards(t *testing.T) {
 func TestFeatureUpdateGuards(t *testing.T) {
 	tab := newFeatureTab(testDeps(t))
 
-	// With no branches, u and U report status instead of confirming.
 	_, cmdU := tab.Update(keyRune('u'), false)
 	_, cmdAll := tab.Update(keyRune('U'), false)
 	if _, ok := evalCmd(t, cmdU).(confirmRequestMsg); ok {
@@ -180,34 +179,20 @@ func TestFeatureUpdateGuards(t *testing.T) {
 			LastCommit: time.Now().Add(-2 * tab.deps.Cfg.StaleAfter)},
 	}
 
-	_, cmd := tab.Update(keyRune('u'), false)
-	cm, ok := evalCmd(t, cmd).(confirmRequestMsg)
-	if !ok {
-		t.Fatalf("expected confirmRequestMsg on u, got %T", cmd)
+	cm := mustConfirmRequest(t, tab, keyRune('u'))
+	if !strings.Contains(cm.req.Title, "feature/vote") || !tab.running {
+		t.Fatalf("unexpected confirm state title=%q running=%v", cm.req.Title, tab.running)
 	}
-	if !strings.Contains(cm.req.Title, "feature/vote") {
-		t.Errorf("confirm title = %q, want feature/vote", cm.req.Title)
-	}
-	if !tab.running {
-		t.Error("running not set while dialog open")
-	}
-
-	// While running, a second u/U is refused.
 	_, cmd2 := tab.Update(keyRune('u'), false)
 	if _, ok := evalCmd(t, cmd2).(confirmRequestMsg); ok {
 		t.Fatal("second update confirmation opened while running")
 	}
-
-	// Cancel clears running; U updates only visible behind branches.
 	_, _ = tab.Update(cm.req.OnCancel(), false)
 	if tab.running {
-		t.Error("running stuck after cancel")
+		t.Fatal("running stuck after cancel")
 	}
-	_, cmd = tab.Update(keyRune('U'), false)
-	cm, ok = evalCmd(t, cmd).(confirmRequestMsg)
-	if !ok {
-		t.Fatal("U did not open confirm")
-	}
+
+	cm = mustConfirmRequest(t, tab, keyRune('U'))
 	if !strings.Contains(cm.req.Title, "feature/vote") ||
 		strings.Contains(cm.req.Title, "feature/other") ||
 		strings.Contains(cm.req.Title, "feature/gone") {
@@ -215,15 +200,23 @@ func TestFeatureUpdateGuards(t *testing.T) {
 	}
 	_, _ = tab.Update(cm.req.OnCancel(), false)
 
-	// s reveals stale branches; U then includes feature/gone.
 	_, _ = tab.Update(keyRune('s'), false)
 	if !tab.showStale {
 		t.Fatal("s did not reveal stale branches")
 	}
-	_, cmd = tab.Update(keyRune('U'), false)
-	cm, ok = evalCmd(t, cmd).(confirmRequestMsg)
-	if !ok || !strings.Contains(cm.req.Body, "feature/gone") {
+	cm = mustConfirmRequest(t, tab, keyRune('U'))
+	if !strings.Contains(cm.req.Body, "feature/gone") {
 		t.Errorf("U after s = %+v, want feature/gone in body", cm)
 	}
 	_, _ = tab.Update(cm.req.OnCancel(), false)
+}
+
+func mustConfirmRequest(t *testing.T, tab Tab, msg tea.Msg) confirmRequestMsg {
+	t.Helper()
+	_, cmd := tab.Update(msg, false)
+	cm, ok := evalCmd(t, cmd).(confirmRequestMsg)
+	if !ok {
+		t.Fatalf("expected confirmRequestMsg, got %T", evalCmd(t, cmd))
+	}
+	return cm
 }

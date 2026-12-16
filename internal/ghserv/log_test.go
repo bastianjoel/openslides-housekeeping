@@ -8,7 +8,7 @@ import (
 )
 
 func TestRequestObserverSeesRequests(t *testing.T) {
-	s := newTestService(t, func(w http.ResponseWriter, r *http.Request) {
+	s := newTestService(t, func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"login": "testuser"}`))
 	})
@@ -35,7 +35,7 @@ func TestRequestObserverSeesRequests(t *testing.T) {
 }
 
 func TestRequestObserverReportsErrorStatus(t *testing.T) {
-	s := newTestService(t, func(w http.ResponseWriter, r *http.Request) {
+	s := newTestService(t, func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusNotFound)
 		_, _ = w.Write([]byte(`{"message": "Not Found"}`))
 	})
@@ -53,7 +53,7 @@ func TestRequestObserverReportsErrorStatus(t *testing.T) {
 }
 
 func TestRequestObserverWithoutObserverIsHarmless(t *testing.T) {
-	s := newTestService(t, func(w http.ResponseWriter, r *http.Request) {
+	s := newTestService(t, func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"login": "testuser"}`))
 	})

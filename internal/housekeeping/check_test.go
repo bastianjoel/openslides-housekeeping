@@ -286,77 +286,10 @@ func TestReportMainInspectsServiceBranchHeads(t *testing.T) {
 // old state; the fresh Report (what the c key and the CLI check use) must
 // read the moved heads and call the branch aligned.
 func TestReportFreshCtxSeesMergedUpdate(t *testing.T) {
-	const (
-		cliHeadOld  = "1212121212121212121212121212121212121212"
-		cliHeadNew  = "2323232323232323232323232323232323232323"
-		voteHead    = "aaaaaaaabbbbbbbbccccccccddddddddeeeeeeee"
-		voteHeadNew = "3434343434343434343434343434343434343434"
-	)
 	var moved bool // the update PR merged: the service branch heads moved
 	var cliBranchHits int
+	eng := newTestEngine(t, freshUpdateHandler(t, &moved, &cliBranchHits))
 
-	eng := newTestEngine(t, func(w http.ResponseWriter, r *http.Request) {
-		path := r.URL.Path
-		cliHead := cliHeadOld
-		if moved {
-			cliHead = cliHeadNew
-		}
-		vote := voteHead
-		if moved {
-			vote = voteHeadNew
-		}
-		switch {
-		case path == "/repos/OpenSlides/OpenSlides/branches":
-			writeJSON(w, `[{"name": "main", "commit": {"sha": "`+testMainHead+`"}}]`)
-		case path == "/repos/OpenSlides/openslides-go/branches":
-			writeJSON(w, `[{"name": "main", "commit": {"sha": "`+testGoHead+`"}},
-				{"name": "feature/vote", "commit": {"sha": "`+testGoHead+`"}}]`)
-		case path == "/repos/OpenSlides/openslides-vote-service/branches":
-			writeJSON(w, `[{"name": "feature/vote", "commit": {"sha": "`+vote+`"}}]`)
-		case path == "/repos/OpenSlides/openslides-cli/branches":
-			cliBranchHits++
-			writeJSON(w, `[{"name": "feature/vote", "commit": {"sha": "`+cliHead+`"}}]`)
-		case path == "/repos/OpenSlides/OpenSlides/git/trees/main":
-			writeJSON(w, `{"sha": "`+testMainHead+`", "truncated": false, "tree": [
-				{"path": "lib/openslides-go", "type": "commit", "sha": "`+testGoHead+`"},
-				{"path": "openslides-vote-service", "type": "commit", "sha": "`+voteHead+`"},
-				{"path": "openslides-cli", "type": "commit", "sha": "`+cliHeadOld+`"}
-			]}`)
-		case path == "/repos/OpenSlides/openslides-vote-service/git/trees/"+voteHead,
-			path == "/repos/OpenSlides/openslides-vote-service/git/trees/"+voteHeadNew,
-			path == "/repos/OpenSlides/openslides-cli/git/trees/"+cliHeadOld,
-			path == "/repos/OpenSlides/openslides-cli/git/trees/"+cliHeadNew:
-			writeJSON(w, `{"truncated": false, "tree": [
-				{"path": "go.mod", "type": "blob", "sha": "deadbeefdeadbeef"},
-				{"path": "meta", "type": "commit", "sha": "`+testMetaSHA+`"}
-			]}`)
-		case path == "/repos/OpenSlides/openslides-go/git/trees/"+testGoHead:
-			writeJSON(w, `{"truncated": false, "tree": [
-				{"path": "meta", "type": "commit", "sha": "`+testMetaSHA+`"}
-			]}`)
-		case strings.Contains(path, "/contents/go.mod"):
-			content := "module example\n"
-			if !strings.Contains(path, "/openslides-go/") {
-				// The merged state pins the go branch head; the old state
-				// lags behind it.
-				pin := testGoPin
-				switch r.URL.Query().Get("ref") {
-				case cliHeadNew, voteHeadNew:
-					pin = testGoHead[:12]
-				}
-				content = "module example\n\nrequire github.com/OpenSlides/openslides-go v0.0.0-20261211143702-" + pin + "\n"
-			}
-			writeJSON(w, fmt.Sprintf(`{"type": "file", "encoding": "base64", "content": %q}`,
-				base64.StdEncoding.EncodeToString([]byte(content))))
-		case strings.Contains(path, "/commits/"):
-			writeJSON(w, `{"sha": "`+testGoHead+`", "commit": {"committer": {"name": "c", "email": "c@x", "date": "2026-12-11T14:37:02Z"}}}`)
-		default:
-			t.Errorf("unexpected path %s", path)
-			w.WriteHeader(http.StatusNotFound)
-		}
-	})
-
-	// The services lag behind the go branch head.
 	first, err := eng.Report(context.Background(), "feature/vote")
 	if err != nil {
 		t.Fatalf("Report: %v", err)
@@ -365,49 +298,83 @@ func TestReportFreshCtxSeesMergedUpdate(t *testing.T) {
 		t.Fatal("the services lag behind the branch head; GoAligned must be false")
 	}
 
-	// The update PR merges: the service branch heads move to commits that
-	// pin the go branch head.
 	moved = true
 
-	// The cached report keeps the old view (the branch cache is warm);
-	// that is the documented TTL behaviour background refreshes live with.
+	// The cached report keeps the old view while the branch cache is warm.
 	stale, err := eng.Report(context.Background(), "feature/vote")
 	if err != nil {
 		t.Fatalf("cached Report: %v", err)
 	}
-	if stale.GoAligned {
-		t.Error("the cached report must still show the old state before the refresh")
-	}
-	if cliBranchHits != 1 {
-		t.Fatalf("cli branch list fetched %d times, want the cached 1", cliBranchHits)
+	if stale.GoAligned || cliBranchHits != 1 {
+		t.Fatalf("stale GoAligned=%v cliBranchHits=%d, want false / 1", stale.GoAligned, cliBranchHits)
 	}
 
-	// The fresh report (c key, CLI check) sees the merged state.
+	// FreshCtx bypasses cache, sees merged state, and refreshes the cache.
 	fresh, err := eng.Report(ghserv.FreshCtx(context.Background()), "feature/vote")
 	if err != nil {
 		t.Fatalf("fresh Report: %v", err)
 	}
-	if !fresh.GoAligned {
-		t.Errorf("fresh report still flags the branch; issues: %v", fresh.Issues)
-	}
-	if fresh.TargetGo != testGoHead {
-		t.Errorf("TargetGo = %q, want %q", fresh.TargetGo, testGoHead)
-	}
-	if cliBranchHits != 2 {
-		t.Errorf("cli branch list fetched %d times, want 2 (fresh bypass, then cache)", cliBranchHits)
+	if !fresh.GoAligned || fresh.TargetGo != testGoHead || cliBranchHits != 2 {
+		t.Fatalf("fresh aligned=%v target=%q hits=%d", fresh.GoAligned, fresh.TargetGo, cliBranchHits)
 	}
 
-	// The fresh read refreshed the cache: a normal report now agrees
-	// without hitting the API again.
 	after, err := eng.Report(context.Background(), "feature/vote")
 	if err != nil {
 		t.Fatalf("Report after refresh: %v", err)
 	}
-	if !after.GoAligned {
-		t.Errorf("report after refresh still flags the branch; issues: %v", after.Issues)
+	if !after.GoAligned || cliBranchHits != 2 {
+		t.Errorf("after refresh aligned=%v hits=%d", after.GoAligned, cliBranchHits)
 	}
-	if cliBranchHits != 2 {
-		t.Errorf("cli branch list fetched %d times after refresh, want 2", cliBranchHits)
+}
+
+func freshUpdateHandler(t *testing.T, moved *bool, cliBranchHits *int) http.HandlerFunc {
+	const (
+		cliHeadOld  = "1212121212121212121212121212121212121212"
+		cliHeadNew  = "2323232323232323232323232323232323232323"
+		voteHead    = "aaaaaaaabbbbbbbbccccccccddddddddeeeeeeee"
+		voteHeadNew = "3434343434343434343434343434343434343434"
+	)
+	return func(w http.ResponseWriter, r *http.Request) {
+		path := r.URL.Path
+		cliHead, vote := cliHeadOld, voteHead
+		if *moved {
+			cliHead, vote = cliHeadNew, voteHeadNew
+		}
+		switch {
+		case path == "/repos/OpenSlides/OpenSlides/branches":
+			writeJSON(w, `[{"name": "main", "commit": {"sha": "`+testMainHead+`"}}]`)
+		case path == "/repos/OpenSlides/openslides-go/branches":
+			writeJSON(w, `[{"name": "main", "commit": {"sha": "`+testGoHead+`"}}, {"name": "feature/vote", "commit": {"sha": "`+testGoHead+`"}}]`)
+		case path == "/repos/OpenSlides/openslides-vote-service/branches":
+			writeJSON(w, `[{"name": "feature/vote", "commit": {"sha": "`+vote+`"}}]`)
+		case path == "/repos/OpenSlides/openslides-cli/branches":
+			*cliBranchHits++
+			writeJSON(w, `[{"name": "feature/vote", "commit": {"sha": "`+cliHead+`"}}]`)
+		case path == "/repos/OpenSlides/OpenSlides/git/trees/main":
+			writeJSON(w, `{"sha": "`+testMainHead+`", "truncated": false, "tree": [{"path": "lib/openslides-go", "type": "commit", "sha": "`+testGoHead+`"}, {"path": "openslides-vote-service", "type": "commit", "sha": "`+voteHead+`"}, {"path": "openslides-cli", "type": "commit", "sha": "`+cliHeadOld+`"}]}`)
+		case path == "/repos/OpenSlides/openslides-vote-service/git/trees/"+voteHead,
+			path == "/repos/OpenSlides/openslides-vote-service/git/trees/"+voteHeadNew,
+			path == "/repos/OpenSlides/openslides-cli/git/trees/"+cliHeadOld,
+			path == "/repos/OpenSlides/openslides-cli/git/trees/"+cliHeadNew:
+			writeJSON(w, `{"truncated": false, "tree": [{"path": "go.mod", "type": "blob", "sha": "deadbeefdeadbeef"}, {"path": "meta", "type": "commit", "sha": "`+testMetaSHA+`"}]}`)
+		case path == "/repos/OpenSlides/openslides-go/git/trees/"+testGoHead:
+			writeJSON(w, `{"truncated": false, "tree": [{"path": "meta", "type": "commit", "sha": "`+testMetaSHA+`"}]}`)
+		case strings.Contains(path, "/contents/go.mod"):
+			content := "module example\n"
+			if !strings.Contains(path, "/openslides-go/") {
+				pin := testGoPin
+				if ref := r.URL.Query().Get("ref"); ref == cliHeadNew || ref == voteHeadNew {
+					pin = testGoHead[:12]
+				}
+				content = "module example\n\nrequire github.com/OpenSlides/openslides-go v0.0.0-20261211143702-" + pin + "\n"
+			}
+			writeJSON(w, fmt.Sprintf(`{"type": "file", "encoding": "base64", "content": %q}`, base64.StdEncoding.EncodeToString([]byte(content))))
+		case strings.Contains(path, "/commits/"):
+			writeJSON(w, `{"sha": "`+testGoHead+`", "commit": {"committer": {"name": "c", "email": "c@x", "date": "2026-12-11T14:37:02Z"}}}`)
+		default:
+			t.Errorf("unexpected path %s", path)
+			w.WriteHeader(http.StatusNotFound)
+		}
 	}
 }
 
@@ -448,7 +415,7 @@ func TestBranchLastCommitDeterministicOrder(t *testing.T) {
 		}
 	})
 
-	for i := 0; i < 10; i++ {
+	for i := range 10 {
 		_, repo, err := eng.BranchLastCommit(context.Background(), "feature/x")
 		if err != nil {
 			t.Fatalf("BranchLastCommit: %v", err)

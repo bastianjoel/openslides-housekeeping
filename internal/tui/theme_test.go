@@ -64,7 +64,7 @@ func TestFitLinesPadsAndTruncates(t *testing.T) {
 func TestWrapText(t *testing.T) {
 	body := "j/k: select · space: mark · m: merge"
 	got := wrapText(body, 20)
-	for _, line := range strings.Split(got, "\n") {
+	for line := range strings.SplitSeq(got, "\n") {
 		if lipgloss.Width(line) > 20 {
 			t.Errorf("line too wide (%d): %q", lipgloss.Width(line), line)
 		}

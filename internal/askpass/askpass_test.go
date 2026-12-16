@@ -43,7 +43,7 @@ func TestHelperFailsWithoutListener(t *testing.T) {
 
 func TestHandlerErrorYieldsEmptyAnswer(t *testing.T) {
 	t.Setenv("XDG_CACHE_HOME", t.TempDir())
-	stop, err := Serve(func(prompt string) (string, error) {
+	stop, err := Serve(func(_ string) (string, error) {
 		return "", errors.New("user declined")
 	})
 	if err != nil {
@@ -76,7 +76,7 @@ func TestStaleSocketIsReplaced(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	stop, err := Serve(func(prompt string) (string, error) { return "ok", nil })
+	stop, err := Serve(func(_ string) (string, error) { return "ok", nil })
 	if err != nil {
 		t.Fatalf("Serve with stale socket: %v", err)
 	}
@@ -156,10 +156,8 @@ func TestServeSerializesPrompts(t *testing.T) {
 	defer stop()
 
 	var wg sync.WaitGroup
-	for i := 0; i < 4; i++ {
-		wg.Add(1)
-		go func(n int) {
-			defer wg.Done()
+	for n := range 4 {
+		wg.Go(func() {
 			p := string(rune('a' + n))
 			ans, err := Helper(p)
 			if err != nil {
@@ -169,7 +167,7 @@ func TestServeSerializesPrompts(t *testing.T) {
 			if ans != "ans:"+p {
 				t.Errorf("Helper(%q) = %q, want ans:%s", p, ans, p)
 			}
-		}(i)
+		})
 	}
 	wg.Wait()
 
@@ -179,12 +177,8 @@ func TestServeSerializesPrompts(t *testing.T) {
 
 	// Idempotent concurrent stop calls must not race or panic.
 	var stopWG sync.WaitGroup
-	for i := 0; i < 4; i++ {
-		stopWG.Add(1)
-		go func() {
-			defer stopWG.Done()
-			stop()
-		}()
+	for range 4 {
+		stopWG.Go(stop)
 	}
 	stopWG.Wait()
 }

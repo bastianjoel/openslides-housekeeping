@@ -187,119 +187,136 @@ func (t *syncTab) Update(msg tea.Msg, verbose bool) (Tab, tea.Cmd) {
 		}, nil)
 		_, innerCmd := t.Update(msg.inner, verbose)
 		return t, tea.Batch(innerCmd, nextCmd)
-
 	case syncPlanMsg:
-		t.planLoading = false
-		if msg.err != nil {
-			t.plan = nil
-			t.planErr = msg.err.Error()
-			return t, setStatusCmd("plan failed: "+msg.err.Error(), true)
-		}
-		t.plan = msg.plan
-		t.planErr = ""
-		t.results = nil
-		t.logs = nil
-		t.vp.GotoTop()
-		return t, setStatusCmd(fmt.Sprintf("plan for %s: %d actionable item%s of %d",
-			msg.plan.Branch, len(msg.plan.Actionable()), plural(len(msg.plan.Actionable())), len(msg.plan.Items)), false)
-
+		return t, t.handlePlanMsg(msg)
 	case syncLogMsg:
 		t.logs = append(t.logs, string(msg))
 		t.vp.GotoBottom()
 		return t, nil
-
 	case syncDoneMsg:
-		t.running = false
-		if msg.err != nil {
-			return t, setStatusCmd("sync failed: "+msg.err.Error(), true)
-		}
-		t.results = msg.results
-		ok := 0
-		for _, r := range msg.results {
-			if r.OK {
-				ok++
-			}
-		}
-		var mutateCmd tea.Cmd
-		if !t.dryRun && ok > 0 {
-			mutateCmd = dataMutatedCmd(true, true)
-		}
-		return t, tea.Batch(
-			setStatusCmd(fmt.Sprintf("sync done: %d/%d ok", ok, len(msg.results)), ok != len(msg.results)),
-			mutateCmd,
-		)
-
+		return t, t.handleDoneMsg(msg)
 	case syncActionCancelledMsg:
 		t.running = false
 		return t, nil
-
 	case tea.PasteMsg:
-		if t.insert && t.focus >= 0 && t.focus <= 2 {
-			var cmd tea.Cmd
-			t.inputs[t.focus], cmd = t.inputs[t.focus].Update(msg)
-			return t, cmd
-		}
-		return t, nil
-
+		return t, t.handlePaste(msg)
 	case tea.MouseWheelMsg:
 		var cmd tea.Cmd
 		t.vp, cmd = t.vp.Update(msg)
 		return t, cmd
-
 	case tea.KeyPressMsg:
-		if t.insert {
-			return t.updateInsert(msg)
-		}
-		switch {
-		case key.Matches(msg, navKeys.Down), msg.String() == "tab":
-			if t.focus < 4 {
-				t.focus++
-			}
-			return t, nil
-		case key.Matches(msg, navKeys.Up), msg.String() == "shift+tab":
-			if t.focus > 0 {
-				t.focus--
-			}
-			return t, nil
-		case key.Matches(msg, syncKeys.Edit):
-			switch t.focus {
-			case 0, 1, 2:
-				return t, t.startEdit()
-			case 3:
-				t.dryRun = !t.dryRun
-				return t, setStatusCmd("dry-run "+onOff(t.dryRun), false)
-			case 4:
-				t.combined = !t.combined
-				return t, setStatusCmd("combined go+meta PRs "+onOff(t.combined), false)
-			}
-			return t, nil
-		case key.Matches(msg, navKeys.Mark):
-			if t.focus == 3 {
-				t.dryRun = !t.dryRun
-				return t, setStatusCmd("dry-run "+onOff(t.dryRun), false)
-			}
-			if t.focus == 4 {
-				t.combined = !t.combined
-				return t, setStatusCmd("combined go+meta PRs "+onOff(t.combined), false)
-			}
-			return t, nil
-		case key.Matches(msg, syncKeys.DryRun):
-			t.dryRun = !t.dryRun
-			return t, setStatusCmd("dry-run "+onOff(t.dryRun), false)
-		case key.Matches(msg, syncKeys.Combined):
-			t.combined = !t.combined
-			return t, setStatusCmd("combined go+meta PRs "+onOff(t.combined), false)
-		case key.Matches(msg, syncKeys.Plan):
-			return t, t.startPlanCmd()
-		case key.Matches(msg, syncKeys.Execute):
-			return t, t.requestExecute(verbose)
-		case key.Matches(msg, navKeys.PageDown), key.Matches(msg, navKeys.PageUp):
-			var cmd tea.Cmd
-			t.vp, cmd = t.vp.Update(msg)
-			return t, cmd
-		}
+		return t.handleKey(msg, verbose)
 	}
 	return t, nil
+}
+
+func (t *syncTab) handlePlanMsg(msg syncPlanMsg) tea.Cmd {
+	t.planLoading = false
+	if msg.err != nil {
+		t.plan = nil
+		t.planErr = msg.err.Error()
+		return setStatusCmd("plan failed: "+msg.err.Error(), true)
+	}
+	t.plan = msg.plan
+	t.planErr = ""
+	t.results = nil
+	t.logs = nil
+	t.vp.GotoTop()
+	return setStatusCmd(fmt.Sprintf("plan for %s: %d actionable item%s of %d",
+		msg.plan.Branch, len(msg.plan.Actionable()), plural(len(msg.plan.Actionable())), len(msg.plan.Items)), false)
+}
+
+func (t *syncTab) handleDoneMsg(msg syncDoneMsg) tea.Cmd {
+	t.running = false
+	if msg.err != nil {
+		return setStatusCmd("sync failed: "+msg.err.Error(), true)
+	}
+	t.results = msg.results
+	ok := 0
+	for _, r := range msg.results {
+		if r.OK {
+			ok++
+		}
+	}
+	var mutateCmd tea.Cmd
+	if !t.dryRun && ok > 0 {
+		mutateCmd = dataMutatedCmd(true, true)
+	}
+	return tea.Batch(
+		setStatusCmd(fmt.Sprintf("sync done: %d/%d ok", ok, len(msg.results)), ok != len(msg.results)),
+		mutateCmd,
+	)
+}
+
+func (t *syncTab) handlePaste(msg tea.PasteMsg) tea.Cmd {
+	if t.insert && t.focus >= 0 && t.focus <= 2 {
+		var cmd tea.Cmd
+		t.inputs[t.focus], cmd = t.inputs[t.focus].Update(msg)
+		return cmd
+	}
+	return nil
+}
+
+func (t *syncTab) handleKey(msg tea.KeyPressMsg, verbose bool) (Tab, tea.Cmd) {
+	if t.insert {
+		return t.updateInsert(msg)
+	}
+	if key.Matches(msg, navKeys.Down) || msg.String() == "tab" {
+		t.focus = min(4, t.focus+1)
+		return t, nil
+	}
+	if key.Matches(msg, navKeys.Up) || msg.String() == "shift+tab" {
+		t.focus = max(0, t.focus-1)
+		return t, nil
+	}
+	if cmd, handled := dispatchKey(msg, []keyAction{
+		{syncKeys.Edit, t.activateFocusedField},
+		{navKeys.Mark, t.toggleFocusedCheckbox},
+		{syncKeys.DryRun, t.toggleDryRun},
+		{syncKeys.Combined, t.toggleCombined},
+		{syncKeys.Plan, t.startPlanCmd},
+		{syncKeys.Execute, func() tea.Cmd { return t.requestExecute(verbose) }},
+	}); handled {
+		return t, cmd
+	}
+	if key.Matches(msg, navKeys.PageDown) || key.Matches(msg, navKeys.PageUp) {
+		var cmd tea.Cmd
+		t.vp, cmd = t.vp.Update(msg)
+		return t, cmd
+	}
+	return t, nil
+}
+
+func (t *syncTab) activateFocusedField() tea.Cmd {
+	switch t.focus {
+	case 0, 1, 2:
+		return t.startEdit()
+	case 3:
+		return t.toggleDryRun()
+	case 4:
+		return t.toggleCombined()
+	}
+	return nil
+}
+
+func (t *syncTab) toggleFocusedCheckbox() tea.Cmd {
+	if t.focus == 3 {
+		return t.toggleDryRun()
+	}
+	if t.focus == 4 {
+		return t.toggleCombined()
+	}
+	return nil
+}
+
+func (t *syncTab) toggleDryRun() tea.Cmd {
+	t.dryRun = !t.dryRun
+	return setStatusCmd("dry-run "+onOff(t.dryRun), false)
+}
+
+func (t *syncTab) toggleCombined() tea.Cmd {
+	t.combined = !t.combined
+	return setStatusCmd("combined go+meta PRs "+onOff(t.combined), false)
 }
 
 func (t *syncTab) startPlanCmd() tea.Cmd {
@@ -363,42 +380,50 @@ func (t *syncTab) requestExecute(verbose bool) tea.Cmd {
 	if t.planLoading || t.running {
 		return setStatusCmd("sync already running", true)
 	}
-	req := t.request()
-	plan := t.plan
-	eng := t.deps.Eng
-	ctx := t.deps.ctx()
-	send := t.deps.Send
-	dry := t.dryRun
-	actionables := plan.Actionable()
+	actionables := t.plan.Actionable()
 	if len(actionables) == 0 {
 		return setStatusCmd("no actionable items in plan", false)
 	}
-	logLabel := "sync " + req.Branch
+	req := t.request()
+	title, body, confirmLabel := buildSyncConfirmPrompt(req.Branch, t.dryRun, len(t.plan.Items), actionables)
+	t.running = true
+	return requestConfirmCmd(confirmRequest{
+		Title:        title,
+		Body:         body,
+		ConfirmLabel: confirmLabel,
+		Destructive:  !t.dryRun,
+		OnConfirm:    t.executeSyncCmd(t.plan, req.Branch, t.dryRun, verbose),
+		OnCancel:     func() tea.Msg { return syncActionCancelledMsg{} },
+	})
+}
+
+func buildSyncConfirmPrompt(branch string, dry bool, totalItems int, actionables []housekeeping.SyncItem) (title, body, confirmLabel string) {
+	verb, confirmLabel := "Execute sync", "Execute"
+	if dry {
+		verb, confirmLabel = "Dry-run sync", "Run Dry-Run"
+	}
+	title = fmt.Sprintf("%s branch %s (%d actionable of %d items)?",
+		verb, branch, len(actionables), totalItems)
+	if len(actionables) <= 1 {
+		return title, "", confirmLabel
+	}
+	items := make([]string, 0, len(actionables))
+	for _, item := range actionables {
+		items = append(items, fmt.Sprintf("%s — %s via %s", item.Repo, item.Kind, item.HeadBranch))
+	}
+	lines := bulletLines(title, items, 10)
+	return lines[0], strings.Join(lines[1:], "\n"), confirmLabel
+}
+
+func (t *syncTab) executeSyncCmd(plan *housekeeping.SyncPlan, branch string, dry, verbose bool) tea.Cmd {
+	eng := t.deps.Eng
+	ctx := t.deps.ctx()
+	send := t.deps.Send
+	logLabel := "sync " + branch
 	if dry {
 		logLabel += " (dry-run)"
 	}
-
-	verb := "Execute sync"
-	confirmLabel := "Execute"
-	if dry {
-		verb = "Dry-run sync"
-		confirmLabel = "Run Dry-Run"
-	}
-	title := fmt.Sprintf("%s branch %s (%d actionable of %d items)?",
-		verb, req.Branch, len(actionables), len(plan.Items))
-	body := ""
-	if len(actionables) > 1 {
-		items := make([]string, 0, len(actionables))
-		for _, item := range actionables {
-			items = append(items, fmt.Sprintf("%s — %s via %s", item.Repo, item.Kind, item.HeadBranch))
-		}
-		lines := bulletLines(title, items, 10)
-		title = lines[0]
-		body = strings.Join(lines[1:], "\n")
-	}
-
-	t.running = true
-	run := func() tea.Msg {
+	return func() tea.Msg {
 		ch := make(chan tea.Msg, 256)
 		go func() {
 			defer close(ch)
@@ -416,21 +441,8 @@ func (t *syncTab) requestExecute(verbose bool) tea.Cmd {
 					}
 				},
 			})
-			note := ""
-			ok := err == nil
-			if err != nil {
-				note = err.Error()
-			} else {
-				doneCount := 0
-				for _, r := range results {
-					if r.OK {
-						doneCount++
-					}
-				}
-				note = fmt.Sprintf("%d/%d ok", doneCount, len(results))
-			}
 			if send != nil {
-				send(logActionMsg{label: logLabel, done: true, ok: ok, note: note})
+				send(logActionMsg{label: logLabel, done: true, ok: err == nil, note: syncOutcomeNote(results, err)})
 			}
 			ch <- syncDoneMsg{results: results, err: err}
 		}()
@@ -440,15 +452,19 @@ func (t *syncTab) requestExecute(verbose bool) tea.Cmd {
 		}
 		return syncStreamMsg{ch: ch, inner: first}
 	}
+}
 
-	return requestConfirmCmd(confirmRequest{
-		Title:        title,
-		Body:         body,
-		ConfirmLabel: confirmLabel,
-		Destructive:  !dry,
-		OnConfirm:    run,
-		OnCancel:     func() tea.Msg { return syncActionCancelledMsg{} },
-	})
+func syncOutcomeNote(results []housekeeping.SyncResult, err error) string {
+	if err != nil {
+		return err.Error()
+	}
+	doneCount := 0
+	for _, r := range results {
+		if r.OK {
+			doneCount++
+		}
+	}
+	return fmt.Sprintf("%d/%d ok", doneCount, len(results))
 }
 
 func (t *syncTab) View(th Theme, width, height int) string {
@@ -482,7 +498,7 @@ func (t *syncTab) renderForm(th Theme, width, maxHeight int) string {
 
 	var lines []string
 	lines = append(lines, th.HeaderCell.Render(" SYNC CONFIGURATION"))
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		t.inputs[i].SetStyles(tiStyles)
 		t.inputs[i].SetWidth(inputW)
 		marker := "  "
@@ -531,67 +547,8 @@ func (t *syncTab) renderForm(th Theme, width, maxHeight int) string {
 }
 
 func (t *syncTab) renderOutputPane(th Theme, width, height int) string {
-	var lines []string
-
-	switch {
-	case t.planLoading:
-		lines = append(lines, th.Warn.Render(" ◐ computing sync plan…"))
-	case t.planErr != "":
-		lines = append(lines, th.Err.Bold(true).Render(" ✗ Plan error"))
-		for _, wl := range strings.Split(wrapText("   "+t.planErr, max(16, width-2)), "\n") {
-			lines = append(lines, th.Err.Render(wl))
-		}
-	case t.plan != nil:
-		actionable := len(t.plan.Actionable())
-		header := fmt.Sprintf(" PLAN · %s (%d actionable of %d)", t.plan.Branch, actionable, len(t.plan.Items))
-		lines = append(lines, th.HeaderCell.Render(clampLine(header, width)))
-		if len(t.plan.Items) == 0 {
-			lines = append(lines, th.OK.Render("   ✓ everything is aligned, nothing to do"))
-		}
-		repoW := clampInt(width-48, 16, 26)
-		for _, item := range t.plan.Items {
-			var icon string
-			switch item.Action {
-			case housekeeping.ActionCreatePR:
-				icon = th.Accent.Render("→")
-			case housekeeping.ActionUpdatePR:
-				icon = th.Accent.Render("↻")
-			default:
-				icon = th.Dim.Render("=")
-			}
-			var detail string
-			if item.Kind == housekeeping.PinGoMeta {
-				detail = fmt.Sprintf("go %s→%s · meta %s→%s (%s)",
-					short7(item.Current), short7(item.Target),
-					short7(item.MetaCurrent), short7(item.MetaTarget),
-					item.HeadBranch)
-			} else {
-				detail = fmt.Sprintf("%s %s → %s (%s)",
-					string(item.Kind),
-					short7(item.Current), short7(item.Target),
-					item.HeadBranch)
-			}
-			if item.Action == housekeeping.ActionSkip {
-				detail = th.Dim.Render(string(item.Kind) + " · " + item.SkipReason)
-			}
-			lines = append(lines, clampLine("   "+icon+" "+cell(item.Repo, repoW)+" "+detail, width))
-		}
-	}
-
-	if rows := syncResultRows(t.results); len(rows) > 0 {
-		if len(lines) > 0 {
-			lines = append(lines, "")
-		}
-		lines = append(lines, renderResults(th, rows, width)...)
-	} else if len(t.logs) > 0 {
-		if len(lines) > 0 {
-			lines = append(lines, "")
-		}
-		lines = append(lines, th.HeaderCell.Render(" LOG"))
-		for _, ln := range t.logs {
-			lines = append(lines, th.Dim.Render(clampLine("   "+ln, width)))
-		}
-	}
+	lines := t.renderPlanLines(th, width)
+	lines = t.appendExecutionOutput(lines, th, width)
 
 	if len(lines) == 0 {
 		return emptyState(th, width, height, th.Dim.Render("⇄"), "Enter a branch and press p to compute a sync plan", "or jump from Pins with S")
@@ -601,6 +558,80 @@ func (t *syncTab) renderOutputPane(th Theme, width, height int) string {
 	t.vp.SetHeight(height)
 	t.vp.SetContentLines(lines)
 	return fitLines(t.vp.View(), height)
+}
+
+func (t *syncTab) renderPlanLines(th Theme, width int) []string {
+	switch {
+	case t.planLoading:
+		return []string{th.Warn.Render(" ◐ computing sync plan…")}
+	case t.planErr != "":
+		lines := []string{th.Err.Bold(true).Render(" ✗ Plan error")}
+		for wl := range strings.SplitSeq(wrapText("   "+t.planErr, max(16, width-2)), "\n") {
+			lines = append(lines, th.Err.Render(wl))
+		}
+		return lines
+	case t.plan != nil:
+		return renderSyncPlanLines(th, t.plan, width)
+	default:
+		return nil
+	}
+}
+
+func renderSyncPlanLines(th Theme, plan *housekeeping.SyncPlan, width int) []string {
+	header := fmt.Sprintf(" PLAN · %s (%d actionable of %d)", plan.Branch, len(plan.Actionable()), len(plan.Items))
+	lines := []string{th.HeaderCell.Render(clampLine(header, width))}
+	if len(plan.Items) == 0 {
+		return append(lines, th.OK.Render("   ✓ everything is aligned, nothing to do"))
+	}
+	repoW := clampInt(width-48, 16, 26)
+	for _, item := range plan.Items {
+		lines = append(lines, formatSyncPlanItem(th, item, repoW, width))
+	}
+	return lines
+}
+
+func formatSyncPlanItem(th Theme, item housekeeping.SyncItem, repoW, width int) string {
+	icon := th.Dim.Render("=")
+	switch item.Action {
+	case housekeeping.ActionCreatePR:
+		icon = th.Accent.Render("→")
+	case housekeeping.ActionUpdatePR:
+		icon = th.Accent.Render("↻")
+	}
+	var detail string
+	switch {
+	case item.Action == housekeeping.ActionSkip:
+		detail = th.Dim.Render(string(item.Kind) + " · " + item.SkipReason)
+	case item.Kind == housekeeping.PinGoMeta:
+		detail = fmt.Sprintf("go %s→%s · meta %s→%s (%s)",
+			short7(item.Current), short7(item.Target),
+			short7(item.MetaCurrent), short7(item.MetaTarget),
+			item.HeadBranch)
+	default:
+		detail = fmt.Sprintf("%s %s → %s (%s)",
+			string(item.Kind), short7(item.Current), short7(item.Target), item.HeadBranch)
+	}
+	return clampLine("   "+icon+" "+cell(item.Repo, repoW)+" "+detail, width)
+}
+
+func (t *syncTab) appendExecutionOutput(lines []string, th Theme, width int) []string {
+	if rows := syncResultRows(t.results); len(rows) > 0 {
+		if len(lines) > 0 {
+			lines = append(lines, "")
+		}
+		return append(lines, renderResults(th, rows, width)...)
+	}
+	if len(t.logs) == 0 {
+		return lines
+	}
+	if len(lines) > 0 {
+		lines = append(lines, "")
+	}
+	lines = append(lines, th.HeaderCell.Render(" LOG"))
+	for _, ln := range t.logs {
+		lines = append(lines, th.Dim.Render(clampLine("   "+ln, width)))
+	}
+	return lines
 }
 
 func short7(sha string) string {

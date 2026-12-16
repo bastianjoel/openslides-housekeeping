@@ -51,48 +51,15 @@ func pr404(w http.ResponseWriter, r *http.Request) bool {
 }
 
 func TestCollectPRsSnapshotRoundTrip(t *testing.T) {
-	eng := newTestEngine(t, func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case pr404(w, r):
-		case r.URL.Path == "/repos/OpenSlides/OpenSlides/pulls":
-			writeJSON(w, `[
-			  {"number": 42, "title": "Update openslides-go (main)", "draft": false,
-			   "head": {"ref": "dep/update-go-main", "sha": "0123456789abcdef0123456789abcdef01234567",
-			            "user": {"login": "openslides-automation"}},
-			   "base": {"ref": "main"},
-			   "user": {"login": "openslides-automation", "type": "Bot"},
-			   "html_url": "https://github.com/OpenSlides/OpenSlides/pull/42"},
-			  {"number": 43, "title": "wip", "draft": true,
-			   "head": {"ref": "dep/update-go-main", "sha": "b"},
-			   "base": {"ref": "main"},
-			   "user": {"login": "someone"},
-			   "html_url": "https://github.com/OpenSlides/OpenSlides/pull/43"}
-			]`)
-		case strings.Contains(r.URL.Path, "/check-runs"):
-			writeJSON(w, `{"check_runs": [{"name": "test", "status": "completed", "conclusion": "success"}]}`)
-		case strings.Contains(r.URL.Path, "/protection"):
-			// 404: protection unreadable, checks stay conservatively required.
-			w.WriteHeader(http.StatusNotFound)
-			writeJSON(w, `{"message":"not found"}`)
-		case strings.Contains(r.URL.Path, "/commits/"):
-			writeJSON(w, `{"sha": "0123456789abcdef0123456789abcdef01234567",
-						  "commit": {"committer": {"name": "bot", "email": "b@x", "date": "2026-12-01T10:30:00Z"}}}`)
-		default:
-			t.Errorf("unexpected path %s", r.URL.Path)
-			w.WriteHeader(http.StatusNotFound)
-		}
-	})
+	eng := newTestEngine(t, prSnapshotHandler(t))
 
 	entries, err := CollectUpdatePRs(context.Background(), eng, nil)
 	if err != nil {
 		t.Fatalf("CollectUpdatePRs: %v", err)
 	}
 	// The draft PR must be skipped.
-	if len(entries) != 1 {
-		t.Fatalf("got %d entries, want 1", len(entries))
-	}
-	if entries[0].Info.Number != 42 || entries[0].Info.HeadRef != "dep/update-go-main" {
-		t.Errorf("unexpected entry: %+v", entries[0].Info)
+	if len(entries) != 1 || entries[0].Info.Number != 42 || entries[0].Info.HeadRef != "dep/update-go-main" {
+		t.Fatalf("unexpected entries: %+v", entries)
 	}
 	if entries[0].Checks == nil || entries[0].Checks.State != ghserv.CheckSuccess {
 		t.Errorf("unexpected checks: %+v", entries[0].Checks)
@@ -102,20 +69,34 @@ func TestCollectPRsSnapshotRoundTrip(t *testing.T) {
 	}
 
 	cached, at := LoadCachedPRs(eng)
-	if at.IsZero() {
-		t.Fatal("snapshot time is zero")
-	}
-	if len(cached) != 1 {
-		t.Fatalf("cached %d entries, want 1", len(cached))
+	if at.IsZero() || len(cached) != 1 {
+		t.Fatalf("cached = %d entries (at=%v), want 1", len(cached), at)
 	}
 	if cached[0].Info.Number != 42 || cached[0].Info.Title != entries[0].Info.Title {
 		t.Errorf("cached entry mismatch: %+v", cached[0].Info)
 	}
-	if cached[0].Checks == nil || cached[0].Checks.State != ghserv.CheckSuccess {
-		t.Errorf("cached checks mismatch: %+v", cached[0].Checks)
+	if cached[0].Checks == nil || cached[0].Checks.State != ghserv.CheckSuccess || !cached[0].HeadAt.Equal(entries[0].HeadAt) {
+		t.Errorf("cached entry metadata mismatch: %+v", cached[0])
 	}
-	if !cached[0].HeadAt.Equal(entries[0].HeadAt) {
-		t.Errorf("cached head date %v, want %v", cached[0].HeadAt, entries[0].HeadAt)
+}
+
+func prSnapshotHandler(t *testing.T) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case pr404(w, r):
+		case r.URL.Path == "/repos/OpenSlides/OpenSlides/pulls":
+			writeJSON(w, `[{"number": 42, "title": "Update openslides-go (main)", "draft": false, "head": {"ref": "dep/update-go-main", "sha": "0123456789abcdef0123456789abcdef01234567", "user": {"login": "openslides-automation"}}, "base": {"ref": "main"}, "user": {"login": "openslides-automation", "type": "Bot"}, "html_url": "https://github.com/OpenSlides/OpenSlides/pull/42"}, {"number": 43, "title": "wip", "draft": true, "head": {"ref": "dep/update-go-main", "sha": "b"}, "base": {"ref": "main"}, "user": {"login": "someone"}, "html_url": "https://github.com/OpenSlides/OpenSlides/pull/43"}]`)
+		case strings.Contains(r.URL.Path, "/check-runs"):
+			writeJSON(w, `{"check_runs": [{"name": "test", "status": "completed", "conclusion": "success"}]}`)
+		case strings.Contains(r.URL.Path, "/protection"):
+			w.WriteHeader(http.StatusNotFound)
+			writeJSON(w, `{"message":"not found"}`)
+		case strings.Contains(r.URL.Path, "/commits/"):
+			writeJSON(w, `{"sha": "0123456789abcdef0123456789abcdef01234567", "commit": {"committer": {"name": "bot", "email": "b@x", "date": "2026-12-01T10:30:00Z"}}}`)
+		default:
+			t.Errorf("unexpected path %s", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
 	}
 }
 
@@ -175,72 +156,73 @@ func TestOpenUpdatePRsByBranch(t *testing.T) {
 	}
 }
 
+type cleanupBranchCase struct {
+	name      string
+	info      ghserv.PRInfo
+	wantDel   []string
+	wantNotes []string
+}
+
 func TestCleanupMergedBranch(t *testing.T) {
-	cases := []struct {
-		name      string
-		info      ghserv.PRInfo
-		wantDel   []string
-		wantNotes []string
-	}{
+	cases := []cleanupBranchCase{
 		{
-			name: "own fork dep branch is deleted",
-			info: ghserv.PRInfo{
-				Repo: "openslides-client", HeadRef: "dep/update-go-main", HeadOwner: "testuser",
-			},
+			name:      "own fork dep branch is deleted",
+			info:      ghserv.PRInfo{Repo: "openslides-client", HeadRef: "dep/update-go-main", HeadOwner: "testuser"},
 			wantDel:   []string{"/repos/testuser/openslides-client/git/refs/heads/dep/update-go-main"},
 			wantNotes: []string{"deleted branch dep/update-go-main"},
 		},
 		{
 			name: "foreign fork branch stays",
-			info: ghserv.PRInfo{
-				Repo: "openslides-client", HeadRef: "dep/update-go-main", HeadOwner: "openslides-automation",
-			},
+			info: ghserv.PRInfo{Repo: "openslides-client", HeadRef: "dep/update-go-main", HeadOwner: "openslides-automation"},
 		},
 		{
 			name: "non-dep branch stays",
-			info: ghserv.PRInfo{
-				Repo: "openslides-client", HeadRef: "feature/vote", HeadOwner: "testuser",
-			},
+			info: ghserv.PRInfo{Repo: "openslides-client", HeadRef: "feature/vote", HeadOwner: "testuser"},
 		},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			var deletes []string
-			eng := newTestEngine(t, func(w http.ResponseWriter, r *http.Request) {
-				switch {
-				case r.URL.Path == "/user":
-					writeJSON(w, `{"login": "testuser"}`)
-				case r.Method == http.MethodDelete && strings.Contains(r.URL.Path, "/git/refs/heads/"):
-					deletes = append(deletes, r.URL.Path)
-					w.WriteHeader(http.StatusNoContent)
-				default:
-					t.Errorf("unexpected path %s %s", r.Method, r.URL.Path)
-					w.WriteHeader(http.StatusNotFound)
-				}
-			})
-
-			var notes []string
-			eng.CleanupMergedBranch(context.Background(), c.info, func(format string, args ...any) {
-				notes = append(notes, fmt.Sprintf(format, args...))
-			})
-
-			if len(deletes) != len(c.wantDel) {
-				t.Fatalf("deletes = %v, want %v", deletes, c.wantDel)
-			}
-			for i, want := range c.wantDel {
-				if deletes[i] != want {
-					t.Errorf("delete %d = %q, want %q", i, deletes[i], want)
-				}
-			}
-			if len(notes) != len(c.wantNotes) {
-				t.Fatalf("notes = %v, want %v", notes, c.wantNotes)
-			}
-			for i, want := range c.wantNotes {
-				if !strings.Contains(notes[i], want) {
-					t.Errorf("note %d = %q, want it to contain %q", i, notes[i], want)
-				}
-			}
+			assertCleanupCase(t, c)
 		})
+	}
+}
+
+func assertCleanupCase(t *testing.T, c cleanupBranchCase) {
+	t.Helper()
+	var deletes []string
+	eng := newTestEngine(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/user":
+			writeJSON(w, `{"login": "testuser"}`)
+		case r.Method == http.MethodDelete && strings.Contains(r.URL.Path, "/git/refs/heads/"):
+			deletes = append(deletes, r.URL.Path)
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			t.Errorf("unexpected path %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+
+	var notes []string
+	eng.CleanupMergedBranch(context.Background(), c.info, func(format string, args ...any) {
+		notes = append(notes, fmt.Sprintf(format, args...))
+	})
+
+	if len(deletes) != len(c.wantDel) {
+		t.Fatalf("deletes = %v, want %v", deletes, c.wantDel)
+	}
+	for i, want := range c.wantDel {
+		if deletes[i] != want {
+			t.Errorf("delete %d = %q, want %q", i, deletes[i], want)
+		}
+	}
+	if len(notes) != len(c.wantNotes) {
+		t.Fatalf("notes = %v, want %v", notes, c.wantNotes)
+	}
+	for i, want := range c.wantNotes {
+		if !strings.Contains(notes[i], want) {
+			t.Errorf("note %d = %q, want it to contain %q", i, notes[i], want)
+		}
 	}
 }
 

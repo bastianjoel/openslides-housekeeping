@@ -19,6 +19,12 @@ type tabHitZone struct {
 	Y     int
 }
 
+type renderedHeaderTab struct {
+	idx   int
+	text  string
+	width int
+}
+
 // renderHeader draws the top navigation bar: brand + org on the left, numbered
 // tabs on the right, and a bottom hairline divider. Also returns clickable X/Y
 // bounds for mouse tab switching.
@@ -28,64 +34,56 @@ func renderHeader(th Theme, org string, authed bool, tabs []Tab, active int, wid
 		brand += "  " + th.WarnPill.Render("! read-only")
 	}
 
-	type renderedTab struct {
-		idx   int
-		text  string
-		width int
-	}
-	var tabParts []renderedTab
-	totalTabsW := 0
-	for i, tab := range tabs {
-		num := fmt.Sprintf("%d", i+1)
-		var label string
-		if i == active {
-			label = th.Accent.Bold(true).Render(num+" ") + th.TabActive.Render(tab.Name())
-		} else {
-			label = th.Dim.Render(num+" ") + th.TabInactive.Render(tab.Name())
-		}
-		item := " " + label + " "
-		w := lipgloss.Width(item)
-		tabParts = append(tabParts, renderedTab{idx: i, text: item, width: w})
-		totalTabsW += w
-	}
-
-	var tabsBar strings.Builder
-	for i, p := range tabParts {
-		if i > 0 {
-			tabsBar.WriteString(" ")
-			totalTabsW++
-		}
-		tabsBar.WriteString(p.text)
-	}
-
-	var hits []tabHitZone
+	tabParts, tabsBar, totalTabsW := renderHeaderTabs(th, tabs, active)
 	hair := th.Hairline.Render(strings.Repeat("─", max(1, width)))
-
 	brandW := lipgloss.Width(brand)
+
 	if brandW+2+totalTabsW <= width {
-		x := width - totalTabsW - 1
-		if x < brandW+2 {
-			x = brandW + 2
-		}
+		x := max(brandW+2, width-totalTabsW-1)
 		pad := strings.Repeat(" ", max(1, x-brandW))
-		curX := brandW + len(pad)
-		for _, p := range tabParts {
-			hits = append(hits, tabHitZone{Index: p.idx, X1: curX, X2: curX + p.width, Y: 0})
-			curX += p.width + 1
-		}
-		row1 := clampLine(brand+pad+tabsBar.String(), width)
+		hits := headerTabHits(tabParts, brandW+len(pad), 0)
+		row1 := clampLine(brand+pad+tabsBar, width)
 		return row1 + "\n" + hair, hits
 	}
 
 	// Stacked header on narrow terminals.
-	curX := 1
-	for _, p := range tabParts {
-		hits = append(hits, tabHitZone{Index: p.idx, X1: curX, X2: curX + p.width, Y: 1})
+	hits := headerTabHits(tabParts, 1, 1)
+	row1 := clampLine(brand, width)
+	row2 := clampLine(" "+tabsBar, width)
+	return row1 + "\n" + row2 + "\n" + hair, hits
+}
+
+func renderHeaderTabs(th Theme, tabs []Tab, active int) ([]renderedHeaderTab, string, int) {
+	parts := make([]renderedHeaderTab, 0, len(tabs))
+	var bar strings.Builder
+	totalW := 0
+	for i, tab := range tabs {
+		num := fmt.Sprintf("%d", i+1)
+		label := th.Dim.Render(num+" ") + th.TabInactive.Render(tab.Name())
+		if i == active {
+			label = th.Accent.Bold(true).Render(num+" ") + th.TabActive.Render(tab.Name())
+		}
+		item := " " + label + " "
+		w := lipgloss.Width(item)
+		if i > 0 {
+			bar.WriteString(" ")
+			totalW++
+		}
+		bar.WriteString(item)
+		parts = append(parts, renderedHeaderTab{idx: i, text: item, width: w})
+		totalW += w
+	}
+	return parts, bar.String(), totalW
+}
+
+func headerTabHits(parts []renderedHeaderTab, startX, y int) []tabHitZone {
+	hits := make([]tabHitZone, 0, len(parts))
+	curX := startX
+	for _, p := range parts {
+		hits = append(hits, tabHitZone{Index: p.idx, X1: curX, X2: curX + p.width, Y: y})
 		curX += p.width + 1
 	}
-	row1 := clampLine(brand, width)
-	row2 := clampLine(" "+tabsBar.String(), width)
-	return row1 + "\n" + row2 + "\n" + hair, hits
+	return hits
 }
 
 // renderFooter draws the hairline divider + dedicated 2-row footer:
@@ -291,7 +289,7 @@ func newHelpModal(title string, sections []helpSection) *helpModal {
 	return &helpModal{title: title, sections: sections, vp: vp}
 }
 
-func (m *helpModal) Update(msg tea.Msg) (close bool, cmd tea.Cmd) {
+func (m *helpModal) Update(msg tea.Msg) (closed bool, cmd tea.Cmd) {
 	if keyMsg, ok := msg.(tea.KeyPressMsg); ok {
 		switch keyMsg.String() {
 		case "?", "esc", "q":

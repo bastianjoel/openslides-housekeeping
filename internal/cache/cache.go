@@ -7,6 +7,7 @@ package cache
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -104,9 +105,12 @@ func (s *Store) Stats() (entries int, bytes int64) {
 	if s.dir == "" {
 		return 0, 0
 	}
-	_ = filepath.WalkDir(s.dir, func(path string, d os.DirEntry, err error) error {
+	_ = filepath.WalkDir(s.dir, func(_ string, d os.DirEntry, err error) error {
 		if err != nil {
-			return nil
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			return err
 		}
 		if d.IsDir() || strings.HasSuffix(d.Name(), ".tmp") {
 			return nil

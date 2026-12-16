@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/http"
 	"os/exec"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -151,9 +152,9 @@ func (s *Service) UserLogin(ctx context.Context) (string, error) {
 			return login, nil
 		}
 	}
-	user, resp, err := s.client.Users.Get(ctx, "")
+	user, _, err := s.client.Users.Get(ctx, "")
 	if err != nil {
-		return "", handleResponse(resp, err, "get authenticated user")
+		return "", handleResponse(err, "get authenticated user")
 	}
 	login := user.GetLogin()
 	s.mu.Lock()
@@ -192,17 +193,35 @@ var (
 )
 
 // handleResponse converts GitHub errors into useful Go errors.
-func handleResponse(resp *github.Response, err error, action string) error {
+func handleResponse(err error, action string) error {
 	if err == nil {
 		return nil
 	}
-	var errResp *github.ErrorResponse
-	if errors.As(err, &errResp) && errResp.Response != nil && errResp.Response.StatusCode == http.StatusNotFound {
+	if isHTTPStatus(err, http.StatusNotFound) {
 		return fmt.Errorf("%s: %w", action, ErrNotFound)
 	}
-	var rateErr *github.RateLimitError
-	if errors.As(err, &rateErr) {
+	if _, ok := errors.AsType[*github.RateLimitError](err); ok {
 		return fmt.Errorf("%s: %w", action, ErrRateLimited)
 	}
 	return fmt.Errorf("%s: %w", action, err)
+}
+
+func isHTTPStatus(err error, codes ...int) bool {
+	errResp, ok := errors.AsType[*github.ErrorResponse](err)
+	return ok && errResp.Response != nil && slices.Contains(codes, errResp.Response.StatusCode)
+}
+
+func paginate[T any](action string, fetch func(page int) ([]T, *github.Response, error)) ([]T, error) {
+	var out []T
+	for page := 1; ; {
+		items, resp, err := fetch(page)
+		if err != nil {
+			return nil, handleResponse(err, action)
+		}
+		out = append(out, items...)
+		if resp == nil || resp.NextPage == 0 {
+			return out, nil
+		}
+		page = resp.NextPage
+	}
 }

@@ -103,31 +103,39 @@ func TestFeatureBranchesScansSubmoduleRepos(t *testing.T) {
 	// The feature branches do not all live in the main repo: feature/vote
 	// also exists in openslides-client, and a submodule repo that cannot be
 	// inspected must not break the list.
-	eng := newTestEngine(t, func(w http.ResponseWriter, r *http.Request) {
+	eng := newTestEngine(t, submoduleFeatureHandler(t))
+
+	branches, err := eng.FeatureBranches(context.Background())
+	if err != nil {
+		t.Fatalf("FeatureBranches: %v", err)
+	}
+	want := []FeatureBranch{
+		{Repo: "openslides-client", Name: "feature/sso-mapping", Head: featBranchSH, Behind: 5},
+		{Repo: "openslides-go", Name: "feature/sso-mapping", Head: featBranchSH, Behind: 5},
+		{Repo: "OpenSlides", Name: "feature/vote", Head: featBranchSH, Ahead: 1, Behind: 2},
+		{Repo: "openslides-client", Name: "feature/vote", Head: featBranchSH, Ahead: 1, Behind: 2},
+	}
+	if len(branches) != len(want) {
+		t.Fatalf("got %d branches, want %d: %+v", len(branches), len(want), branches)
+	}
+	for i, b := range branches {
+		if b != want[i] {
+			t.Errorf("branch %d = %+v, want %+v", i, b, want[i])
+		}
+	}
+}
+
+func submoduleFeatureHandler(t *testing.T) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.URL.Path == "/repos/OpenSlides/OpenSlides/git/trees/main":
-			writeJSON(w, `{"tree": [
-			  {"path": "openslides-client", "type": "commit", "sha": "`+featBranchSH+`"},
-			  {"path": "lib/openslides-go", "type": "commit", "sha": "`+featBranchSH+`"},
-			  {"path": "openslides-gone", "type": "commit", "sha": "`+featBranchSH+`"}
-			]}`)
+			writeJSON(w, `{"tree": [{"path": "openslides-client", "type": "commit", "sha": "`+featBranchSH+`"}, {"path": "lib/openslides-go", "type": "commit", "sha": "`+featBranchSH+`"}, {"path": "openslides-gone", "type": "commit", "sha": "`+featBranchSH+`"}]}`)
 		case r.URL.Path == "/repos/OpenSlides/OpenSlides/branches":
-			writeJSON(w, `[
-			  {"name": "main", "commit": {"sha": "`+featMainSHA+`"}},
-			  {"name": "feature/vote", "commit": {"sha": "`+featBranchSH+`"}},
-			  {"name": "stable/1", "commit": {"sha": "`+featMainSHA+`"}}
-			]`)
+			writeJSON(w, `[{"name": "main", "commit": {"sha": "`+featMainSHA+`"}}, {"name": "feature/vote", "commit": {"sha": "`+featBranchSH+`"}}, {"name": "stable/1", "commit": {"sha": "`+featMainSHA+`"}}]`)
 		case r.URL.Path == "/repos/OpenSlides/openslides-client/branches":
-			writeJSON(w, `[
-			  {"name": "main", "commit": {"sha": "`+featMainSHA+`"}},
-			  {"name": "feature/vote", "commit": {"sha": "`+featBranchSH+`"}},
-			  {"name": "feature/sso-mapping", "commit": {"sha": "`+featBranchSH+`"}}
-			]`)
+			writeJSON(w, `[{"name": "main", "commit": {"sha": "`+featMainSHA+`"}}, {"name": "feature/vote", "commit": {"sha": "`+featBranchSH+`"}}, {"name": "feature/sso-mapping", "commit": {"sha": "`+featBranchSH+`"}}]`)
 		case r.URL.Path == "/repos/OpenSlides/openslides-go/branches":
-			writeJSON(w, `[
-			  {"name": "main", "commit": {"sha": "`+featMainSHA+`"}},
-			  {"name": "feature/sso-mapping", "commit": {"sha": "`+featBranchSH+`"}}
-			]`)
+			writeJSON(w, `[{"name": "main", "commit": {"sha": "`+featMainSHA+`"}}, {"name": "feature/sso-mapping", "commit": {"sha": "`+featBranchSH+`"}}]`)
 		case r.URL.Path == "/repos/OpenSlides/openslides-gone/branches":
 			w.WriteHeader(http.StatusNotFound)
 			writeJSON(w, `{"message": "Not Found"}`)
@@ -138,33 +146,11 @@ func TestFeatureBranchesScansSubmoduleRepos(t *testing.T) {
 				writeJSON(w, `{"ahead_by": 1, "behind_by": 2}`)
 			}
 		case strings.Contains(r.URL.Path, "/commits/"):
-			// Commit times unresolvable: the branches stay unclassified
-			// (never stale) but the list must still work.
 			w.WriteHeader(http.StatusNotFound)
 			writeJSON(w, `{"message": "Not Found"}`)
 		default:
 			t.Errorf("unexpected path %s %s", r.Method, r.URL.Path)
 			w.WriteHeader(http.StatusNotFound)
-		}
-	})
-
-	branches, err := eng.FeatureBranches(context.Background())
-	if err != nil {
-		t.Fatalf("FeatureBranches: %v", err)
-	}
-	// Sorted by name then repo; the unreachable repo is skipped.
-	if len(branches) != 4 {
-		t.Fatalf("got %d branches, want 4: %+v", len(branches), branches)
-	}
-	want := []FeatureBranch{
-		{Repo: "openslides-client", Name: "feature/sso-mapping", Head: featBranchSH, Behind: 5},
-		{Repo: "openslides-go", Name: "feature/sso-mapping", Head: featBranchSH, Behind: 5},
-		{Repo: "OpenSlides", Name: "feature/vote", Head: featBranchSH, Ahead: 1, Behind: 2},
-		{Repo: "openslides-client", Name: "feature/vote", Head: featBranchSH, Ahead: 1, Behind: 2},
-	}
-	for i, b := range branches {
-		if b != want[i] {
-			t.Errorf("branch %d = %+v, want %+v", i, b, want[i])
 		}
 	}
 }
@@ -192,7 +178,7 @@ func TestUpdateFeatureBranchDryRun(t *testing.T) {
 	var logs []string
 	res, err := eng.UpdateFeatureBranch(context.Background(), "OpenSlides", "feature/vote", FeatureUpdateOptions{
 		DryRun:   true,
-		Progress: func(format string, args ...any) { logs = append(logs, format) },
+		Progress: func(format string, _ ...any) { logs = append(logs, format) },
 	})
 	if err != nil {
 		t.Fatalf("UpdateFeatureBranch: %v", err)
@@ -277,9 +263,9 @@ func (f *gitFixture) gitBare(gitDir string, args ...string) string {
 	return f.git(f.root, append([]string{"--git-dir", gitDir}, args...)...)
 }
 
-// bareRef returns the SHA ref points to; ok is false when it does not exist.
-func (f *gitFixture) bareRef(gitDir, ref string) (sha string, ok bool) {
-	out, err := f.tryGit(f.root, "--git-dir", gitDir, "rev-parse", "--verify", ref)
+// bareVoteRef returns the SHA refs/heads/feature/vote points to; ok is false when it does not exist.
+func (f *gitFixture) bareVoteRef(gitDir string) (sha string, ok bool) {
+	out, err := f.tryGit(f.root, "--git-dir", gitDir, "rev-parse", "--verify", "refs/heads/feature/vote")
 	if err != nil {
 		return "", false
 	}
@@ -465,31 +451,7 @@ func flowHandler(t *testing.T, o flowHandlerOpts) http.HandlerFunc {
 			// The fork exists.
 			writeJSON(w, `{"name": "`+o.repo+`"}`)
 		case r.URL.Path == pulls:
-			if r.Method == http.MethodGet {
-				if o.existingPR {
-					writeJSON(w, `[
-					  {"number": 7, "title": "Merge main into feature/vote",
-					   "head": {"ref": "feature/vote", "sha": "`+o.branchSHA+`",
-					            "user": {"login": "testuser"}},
-					   "base": {"ref": "feature/vote"},
-					   "user": {"login": "testuser"},
-					   "html_url": "https://github.com/OpenSlides/`+o.repo+`/pull/7"}
-					]`)
-				} else {
-					writeJSON(w, `[]`)
-				}
-				return
-			}
-			if o.writeTracker != nil {
-				*o.writeTracker = append(*o.writeTracker, r.Method+" "+r.URL.Path)
-			}
-			w.WriteHeader(http.StatusCreated)
-			writeJSON(w, `{"number": 8, "title": "Merge main into feature/vote",
-						  "head": {"ref": "feature/vote", "sha": "`+o.branchSHA+`",
-			                       "user": {"login": "testuser"}},
-						  "base": {"ref": "feature/vote"},
-						  "user": {"login": "testuser"},
-						  "html_url": "https://github.com/OpenSlides/`+o.repo+`/pull/8"}`)
+			handleFlowPulls(w, r, o)
 		case r.URL.Path == "/repos/OpenSlides/"+o.repo+"/issues/8" && r.Method == http.MethodPatch:
 			// The assignment of the freshly created PR.
 			if o.assignBody != nil {
@@ -518,6 +480,22 @@ func flowHandler(t *testing.T, o flowHandlerOpts) http.HandlerFunc {
 			w.WriteHeader(http.StatusNotFound)
 		}
 	}
+}
+
+func handleFlowPulls(w http.ResponseWriter, r *http.Request, o flowHandlerOpts) {
+	if r.Method == http.MethodGet {
+		if o.existingPR {
+			writeJSON(w, `[{"number": 7, "title": "Merge main into feature/vote", "head": {"ref": "feature/vote", "sha": "`+o.branchSHA+`", "user": {"login": "testuser"}}, "base": {"ref": "feature/vote"}, "user": {"login": "testuser"}, "html_url": "https://github.com/OpenSlides/`+o.repo+`/pull/7"}]`)
+		} else {
+			writeJSON(w, `[]`)
+		}
+		return
+	}
+	if o.writeTracker != nil {
+		*o.writeTracker = append(*o.writeTracker, r.Method+" "+r.URL.Path)
+	}
+	w.WriteHeader(http.StatusCreated)
+	writeJSON(w, `{"number": 8, "title": "Merge main into feature/vote", "head": {"ref": "feature/vote", "sha": "`+o.branchSHA+`", "user": {"login": "testuser"}}, "base": {"ref": "feature/vote"}, "user": {"login": "testuser"}, "html_url": "https://github.com/OpenSlides/`+o.repo+`/pull/8"}`)
 }
 
 func TestUpdateFeatureBranchLocalMerge(t *testing.T) {
@@ -554,11 +532,11 @@ func TestUpdateFeatureBranchLocalMerge(t *testing.T) {
 		t.Errorf("merge commit message = %q", msg)
 	}
 	// The org feature branch advanced to the merge commit ...
-	if sha, ok := f.bareRef(f.org, "refs/heads/feature/vote"); !ok || sha != res.MergeSHA {
+	if sha, ok := f.bareVoteRef(f.org); !ok || sha != res.MergeSHA {
 		t.Errorf("org feature/vote = %q (%v), want %q", sha, ok, res.MergeSHA)
 	}
 	// ... and so did the scratch fork branch.
-	if sha, ok := f.bareRef(f.fork, "refs/heads/feature/vote"); !ok || sha != res.MergeSHA {
+	if sha, ok := f.bareVoteRef(f.fork); !ok || sha != res.MergeSHA {
 		t.Errorf("fork feature/vote = %q (%v), want %q", sha, ok, res.MergeSHA)
 	}
 	if res.PRURL != "https://github.com/OpenSlides/OpenSlides/pull/8" {
@@ -603,7 +581,7 @@ func TestUpdateFeatureBranchRequiredCheckFailureBlocks(t *testing.T) {
 	if res.Stage != "checks" {
 		t.Errorf("stage = %q, want %q", res.Stage, "checks")
 	}
-	if sha, ok := f.bareRef(f.org, "refs/heads/feature/vote"); !ok || sha != featureHead {
+	if sha, ok := f.bareVoteRef(f.org); !ok || sha != featureHead {
 		t.Errorf("org feature/vote = %q (%v), want it untouched at %q", sha, ok, featureHead)
 	}
 }
@@ -632,7 +610,7 @@ func TestUpdateFeatureBranchOptionalCheckFailureStillPushes(t *testing.T) {
 	if !res.OK {
 		t.Fatalf("res = %+v, want an optional failure to not block", res)
 	}
-	if sha, ok := f.bareRef(f.org, "refs/heads/feature/vote"); !ok || sha != res.MergeSHA {
+	if sha, ok := f.bareVoteRef(f.org); !ok || sha != res.MergeSHA {
 		t.Errorf("org feature/vote = %q (%v), want %q", sha, ok, res.MergeSHA)
 	}
 }
@@ -674,7 +652,7 @@ func TestUpdateFeatureBranchAutoResolvesSubmoduleAndGenerated(t *testing.T) {
 		t.Errorf("gen.txt = %q, want it regenerated from the feature pin", gen)
 	}
 	// The org feature branch advanced to the merge commit.
-	if sha, ok := f.bareRef(f.org, "refs/heads/feature/vote"); !ok || sha != res.MergeSHA {
+	if sha, ok := f.bareVoteRef(f.org); !ok || sha != res.MergeSHA {
 		t.Errorf("org feature/vote = %q (%v), want %q", sha, ok, res.MergeSHA)
 	}
 }
@@ -704,10 +682,10 @@ func TestUpdateFeatureBranchManualConflict(t *testing.T) {
 	}
 	// The merge aborted before anything was written: the org branch stays
 	// put and the fork was never touched.
-	if sha, ok := f.bareRef(f.org, "refs/heads/feature/vote"); !ok || sha != featureHead {
+	if sha, ok := f.bareVoteRef(f.org); !ok || sha != featureHead {
 		t.Errorf("org feature/vote = %q (%v), want it unchanged at %q", sha, ok, featureHead)
 	}
-	if _, ok := f.bareRef(f.fork, "refs/heads/feature/vote"); ok {
+	if _, ok := f.bareVoteRef(f.fork); ok {
 		t.Error("the fork branch was created although the merge conflicted")
 	}
 	if len(writes) != 0 {
@@ -726,7 +704,7 @@ func TestUpdateFeatureBranchPushDeclined(t *testing.T) {
 	confirmedSHA := ""
 	res, err := eng.UpdateFeatureBranch(context.Background(), "OpenSlides", "feature/vote", FeatureUpdateOptions{
 		PollEvery: time.Millisecond,
-		ConfirmPush: func(repo, branch, sha string) bool {
+		ConfirmPush: func(_, _, sha string) bool {
 			confirmedSHA = sha
 			return false
 		},
@@ -744,10 +722,10 @@ func TestUpdateFeatureBranchPushDeclined(t *testing.T) {
 		t.Error("PRURL empty although the PR was opened")
 	}
 	// The fork holds the merge (scratch space), the org branch does not move.
-	if sha, ok := f.bareRef(f.fork, "refs/heads/feature/vote"); !ok || sha != confirmedSHA {
+	if sha, ok := f.bareVoteRef(f.fork); !ok || sha != confirmedSHA {
 		t.Errorf("fork feature/vote = %q (%v), want %q", sha, ok, confirmedSHA)
 	}
-	if sha, ok := f.bareRef(f.org, "refs/heads/feature/vote"); !ok || sha != featureHead {
+	if sha, ok := f.bareVoteRef(f.org); !ok || sha != featureHead {
 		t.Errorf("org feature/vote = %q (%v), want it unchanged at %q", sha, ok, featureHead)
 	}
 }
@@ -765,7 +743,7 @@ func TestUpdateFeatureBranchReusesOpenPR(t *testing.T) {
 	asked := false
 	res, err := eng.UpdateFeatureBranch(context.Background(), "OpenSlides", "feature/vote", FeatureUpdateOptions{
 		PollEvery: time.Millisecond,
-		ConfirmPush: func(repo, branch, sha string) bool {
+		ConfirmPush: func(_, _, _ string) bool {
 			asked = true
 			return false
 		},
@@ -801,7 +779,7 @@ func TestUpdateFeatureBranchCIFailure(t *testing.T) {
 	asked := false
 	res, err := eng.UpdateFeatureBranch(context.Background(), "OpenSlides", "feature/vote", FeatureUpdateOptions{
 		PollEvery: time.Millisecond,
-		ConfirmPush: func(repo, branch, sha string) bool {
+		ConfirmPush: func(_, _, _ string) bool {
 			asked = true
 			return true
 		},
@@ -815,7 +793,7 @@ func TestUpdateFeatureBranchCIFailure(t *testing.T) {
 	if asked {
 		t.Error("push confirmation asked although CI failed")
 	}
-	if sha, ok := f.bareRef(f.org, "refs/heads/feature/vote"); !ok || sha != featureHead {
+	if sha, ok := f.bareVoteRef(f.org); !ok || sha != featureHead {
 		t.Errorf("org feature/vote = %q (%v), want it unchanged at %q", sha, ok, featureHead)
 	}
 }
@@ -832,7 +810,7 @@ func TestUpdateFeatureBranchCITimeout(t *testing.T) {
 	res, err := eng.UpdateFeatureBranch(context.Background(), "OpenSlides", "feature/vote", FeatureUpdateOptions{
 		PollEvery:   time.Millisecond,
 		WaitTimeout: 20 * time.Millisecond,
-		ConfirmPush: func(repo, branch, sha string) bool { return true },
+		ConfirmPush: func(_, _, _ string) bool { return true },
 	})
 	if err != nil {
 		t.Fatalf("UpdateFeatureBranch: %v", err)

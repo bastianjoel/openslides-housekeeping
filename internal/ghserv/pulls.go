@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -32,27 +33,25 @@ type PRInfo struct {
 
 // OpenPRs returns all open pull requests of a repo.
 func (s *Service) OpenPRs(ctx context.Context, repo string) ([]PRInfo, error) {
-	var result []PRInfo
-	opts := &github.PullRequestListOptions{
-		State:     "open",
-		Sort:      "created",
-		Direction: "desc",
-		PerPage:   100,
-	}
-	for {
-		prs, resp, err := s.client.PullRequests.List(ctx, s.cfg.Org, repo, opts)
-		if err != nil {
-			return nil, handleResponse(resp, err, fmt.Sprintf("list PRs of %s/%s", s.cfg.Org, repo))
-		}
-		for _, pr := range prs {
-			result = append(result, normalizePR(repo, pr))
-		}
-		if resp.NextPage == 0 {
-			break
-		}
-		opts.Page = resp.NextPage
-	}
-	return result, nil
+	return paginate(fmt.Sprintf("list PRs of %s/%s", s.cfg.Org, repo),
+		func(page int) ([]PRInfo, *github.Response, error) {
+			opts := &github.PullRequestListOptions{
+				State:     "open",
+				Sort:      "created",
+				Direction: "desc",
+				Page:      page,
+				PerPage:   100,
+			}
+			prs, resp, err := s.client.PullRequests.List(ctx, s.cfg.Org, repo, opts)
+			if err != nil {
+				return nil, resp, err
+			}
+			batch := make([]PRInfo, 0, len(prs))
+			for _, pr := range prs {
+				batch = append(batch, normalizePR(repo, pr))
+			}
+			return batch, resp, nil
+		})
 }
 
 func normalizePR(repo string, pr *github.PullRequest) PRInfo {
@@ -103,9 +102,9 @@ func (s *Service) FindOpenPRByHead(ctx context.Context, repo, headRef, headOwner
 
 // PRByNumber returns a single pull request.
 func (s *Service) PRByNumber(ctx context.Context, repo string, number int) (*PRInfo, error) {
-	pr, resp, err := s.client.PullRequests.Get(ctx, s.cfg.Org, repo, number)
+	pr, _, err := s.client.PullRequests.Get(ctx, s.cfg.Org, repo, number)
 	if err != nil {
-		return nil, handleResponse(resp, err, fmt.Sprintf("get PR %s/%s#%d", s.cfg.Org, repo, number))
+		return nil, handleResponse(err, fmt.Sprintf("get PR %s/%s#%d", s.cfg.Org, repo, number))
 	}
 	info := normalizePR(repo, pr)
 	return &info, nil
@@ -160,56 +159,9 @@ type CheckDetail struct {
 // zero contexts for commits that never had legacy statuses, which GitHub's
 // own UI does not count as pending either.
 func (s *Service) CheckSummaryFor(ctx context.Context, repo, sha, branch string) (*CheckSummary, error) {
-	// Modern check runs (GitHub Actions).
-	var checks []rawCheck
-
-	opts := &github.ListCheckRunsOptions{PerPage: 100}
-	for {
-		list, resp, err := s.client.Checks.ListCheckRunsForRef(ctx, s.cfg.Org, repo, sha, opts)
-		if err != nil {
-			return nil, handleResponse(resp, err, fmt.Sprintf("check runs of %s/%s@%s", s.cfg.Org, repo, short(sha)))
-		}
-		for _, run := range list.GetCheckRuns() {
-			checks = append(checks, rawCheck{
-				name:       run.GetName(),
-				status:     run.GetStatus(),
-				conclusion: run.GetConclusion(),
-			})
-		}
-		if resp.NextPage == 0 {
-			break
-		}
-		opts.Page = resp.NextPage
-	}
-
-	// Legacy combined status (commit statuses API), only meaningful when
-	// the commit does not use check runs at all.
-	if len(checks) == 0 {
-		status, resp, err := s.client.Repositories.GetCombinedStatus(ctx, s.cfg.Org, repo, sha, nil)
-		if err != nil {
-			var errResp *github.ErrorResponse
-			notFound := errors.As(err, &errResp) && errResp.Response != nil && errResp.Response.StatusCode == http.StatusNotFound
-			if !notFound {
-				return nil, handleResponse(resp, err, fmt.Sprintf("combined status of %s/%s@%s", s.cfg.Org, repo, short(sha)))
-			}
-			// 404: no statuses reported, that's fine.
-		} else if status != nil && status.GetTotalCount() > 0 {
-			for _, st := range status.GetStatuses() {
-				checks = append(checks, rawCheck{
-					name:       st.GetContext(),
-					status:     "completed",
-					conclusion: st.GetState(),
-				})
-			}
-			if len(checks) == 0 {
-				// Total without per-context statuses: one aggregate entry.
-				checks = append(checks, rawCheck{
-					name:       "combined",
-					status:     "completed",
-					conclusion: status.GetState(),
-				})
-			}
-		}
+	checks, err := s.fetchRawChecks(ctx, repo, sha)
+	if err != nil {
+		return nil, err
 	}
 
 	// The required contexts of the branch classify the checks. An
@@ -222,62 +174,129 @@ func (s *Service) CheckSummaryFor(ctx context.Context, repo, sha, branch string)
 
 	summary := &CheckSummary{Required: known}
 	for _, c := range checks {
-		req := known && contextIn(required, c.name)
+		recordCheckDetail(summary, c, known && slices.Contains(required, c.name))
+	}
+	if known {
+		appendMissingRequiredChecks(summary, checks, required)
+	}
+	summary.State = resolveCheckState(summary)
+	return summary, nil
+}
+
+func (s *Service) fetchRawChecks(ctx context.Context, repo, sha string) ([]rawCheck, error) {
+	// Modern check runs (GitHub Actions).
+	checks, err := paginate(fmt.Sprintf("check runs of %s/%s@%s", s.cfg.Org, repo, short(sha)),
+		func(page int) ([]rawCheck, *github.Response, error) {
+			opts := &github.ListCheckRunsOptions{Page: page, PerPage: 100}
+			list, resp, err := s.client.Checks.ListCheckRunsForRef(ctx, s.cfg.Org, repo, sha, opts)
+			if err != nil {
+				return nil, resp, err
+			}
+			batch := make([]rawCheck, 0, len(list.GetCheckRuns()))
+			for _, run := range list.GetCheckRuns() {
+				batch = append(batch, rawCheck{
+					name:       run.GetName(),
+					status:     run.GetStatus(),
+					conclusion: run.GetConclusion(),
+				})
+			}
+			return batch, resp, nil
+		})
+	if err != nil || len(checks) > 0 {
+		return checks, err
+	}
+	// Legacy combined status (commit statuses API), only meaningful when the
+	// commit does not use check runs at all.
+	return s.fetchLegacyStatuses(ctx, repo, sha)
+}
+
+func (s *Service) fetchLegacyStatuses(ctx context.Context, repo, sha string) ([]rawCheck, error) {
+	status, _, err := s.client.Repositories.GetCombinedStatus(ctx, s.cfg.Org, repo, sha, nil)
+	if err != nil {
+		if isHTTPStatus(err, http.StatusNotFound) {
+			return nil, nil
+		}
+		return nil, handleResponse(err, fmt.Sprintf("combined status of %s/%s@%s", s.cfg.Org, repo, short(sha)))
+	}
+	if status == nil || status.GetTotalCount() == 0 {
+		return nil, nil
+	}
+	var checks []rawCheck
+	for _, st := range status.GetStatuses() {
+		checks = append(checks, rawCheck{
+			name:       st.GetContext(),
+			status:     "completed",
+			conclusion: st.GetState(),
+		})
+	}
+	if len(checks) == 0 {
+		// Total without per-context statuses: one aggregate entry.
+		checks = append(checks, rawCheck{
+			name:       "combined",
+			status:     "completed",
+			conclusion: status.GetState(),
+		})
+	}
+	return checks, nil
+}
+
+func recordCheckDetail(summary *CheckSummary, c rawCheck, required bool) {
+	summary.Details = append(summary.Details, CheckDetail{
+		Name:       c.name,
+		Status:     c.status,
+		Conclusion: c.conclusion,
+		Required:   required,
+	})
+	summary.Total++
+	switch {
+	case c.status != "completed":
+		summary.Pending++
+		if required {
+			summary.RequiredPending++
+		}
+	case c.conclusion == "success" || c.conclusion == "skipped" || c.conclusion == "neutral":
+		summary.Passed++
+	default:
+		summary.Failed++
+		if required {
+			summary.RequiredFailed++
+		}
+	}
+}
+
+func appendMissingRequiredChecks(summary *CheckSummary, checks []rawCheck, required []string) {
+	// A required check that has not reported at all is still expected to run;
+	// GitHub counts it as missing and blocks the merge too.
+	for _, name := range required {
+		if slices.ContainsFunc(checks, func(c rawCheck) bool { return c.name == name }) {
+			continue
+		}
 		summary.Details = append(summary.Details, CheckDetail{
-			Name:       c.name,
-			Status:     c.status,
-			Conclusion: c.conclusion,
-			Required:   req,
+			Name:     name,
+			Status:   "not reported",
+			Required: true,
 		})
 		summary.Total++
-		switch {
-		case c.status != "completed":
-			summary.Pending++
-			if req {
-				summary.RequiredPending++
-			}
-		case c.conclusion == "success" || c.conclusion == "skipped" || c.conclusion == "neutral":
-			summary.Passed++
-		default:
-			summary.Failed++
-			if req {
-				summary.RequiredFailed++
-			}
-		}
+		summary.Pending++
+		summary.RequiredPending++
 	}
+}
 
-	if known {
-		// A required check that has not reported at all is still expected
-		// to run; GitHub counts it as missing and blocks the merge too.
-		for _, name := range required {
-			if !contextReported(checks, name) {
-				summary.Details = append(summary.Details, CheckDetail{
-					Name:     name,
-					Status:   "not reported",
-					Required: true,
-				})
-				summary.Total++
-				summary.Pending++
-				summary.RequiredPending++
-			}
-		}
-	}
-
+func resolveCheckState(summary *CheckSummary) CheckState {
 	switch {
 	case summary.Total == 0:
-		summary.State = CheckNone
+		return CheckNone
 	case summary.RequiredFailed > 0:
-		summary.State = CheckFailure
+		return CheckFailure
 	case summary.RequiredPending > 0:
-		summary.State = CheckPending
+		return CheckPending
 	case !summary.Required && summary.Failed > 0:
-		summary.State = CheckFailure
+		return CheckFailure
 	case !summary.Required && summary.Pending > 0:
-		summary.State = CheckPending
+		return CheckPending
 	default:
-		summary.State = CheckSuccess
+		return CheckSuccess
 	}
-	return summary, nil
 }
 
 // requiredStatusChecks returns the required status check contexts of a
@@ -328,18 +347,15 @@ func (s *Service) requiredStatusChecks(ctx context.Context, repo, branch string)
 }
 
 func (s *Service) fetchProtection(ctx context.Context, repo, branch, key string) (protectionInfo, error) {
-	prot, resp, err := s.client.Repositories.GetBranchProtection(ctx, s.cfg.Org, repo, branch)
+	prot, _, err := s.client.Repositories.GetBranchProtection(ctx, s.cfg.Org, repo, branch)
 	if err != nil {
 		if ctx.Err() != nil {
 			return protectionInfo{}, ctx.Err()
 		}
-		var rateErr *github.RateLimitError
-		if errors.As(err, &rateErr) {
-			return protectionInfo{}, handleResponse(resp, err, fmt.Sprintf("get branch protection %s/%s@%s", s.cfg.Org, repo, branch))
+		if _, ok := errors.AsType[*github.RateLimitError](err); ok {
+			return protectionInfo{}, handleResponse(err, fmt.Sprintf("get branch protection %s/%s@%s", s.cfg.Org, repo, branch))
 		}
-		var errResp *github.ErrorResponse
-		if errors.As(err, &errResp) && errResp.Response != nil &&
-			(errResp.Response.StatusCode == http.StatusNotFound || errResp.Response.StatusCode == http.StatusForbidden) {
+		if isHTTPStatus(err, http.StatusNotFound, http.StatusForbidden) {
 			// Unprotected branch or no admin access: cache the negative
 			// answer so the PR sweeps do not hammer the endpoint.
 			s.cacheProtection(key, protectionInfo{})
@@ -347,22 +363,30 @@ func (s *Service) fetchProtection(ctx context.Context, repo, branch, key string)
 		return protectionInfo{}, nil
 	}
 
-	info := protectionInfo{Known: true}
-	if rsc := prot.GetRequiredStatusChecks(); rsc != nil {
-		// The checks field supersedes the deprecated contexts one; only
-		// one of them is populated.
-		if list := rsc.GetChecks(); len(list) > 0 {
-			for _, ch := range list {
-				if ctxName := ch.GetContext(); ctxName != "" {
-					info.Contexts = append(info.Contexts, ctxName)
-				}
-			}
-		} else {
-			info.Contexts = append(info.Contexts, rsc.GetContexts()...)
-		}
+	info := protectionInfo{
+		Known:    true,
+		Contexts: extractRequiredContexts(prot),
 	}
 	s.cacheProtection(key, info)
 	return info, nil
+}
+
+func extractRequiredContexts(prot *github.Protection) []string {
+	rsc := prot.GetRequiredStatusChecks()
+	if rsc == nil {
+		return nil
+	}
+	// The checks field supersedes the deprecated contexts one; only one is populated.
+	if list := rsc.GetChecks(); len(list) > 0 {
+		out := make([]string, 0, len(list))
+		for _, ch := range list {
+			if ctxName := ch.GetContext(); ctxName != "" {
+				out = append(out, ctxName)
+			}
+		}
+		return out
+	}
+	return append([]string(nil), rsc.GetContexts()...)
 }
 
 // cacheProtection stores one protection answer in both cache layers.
@@ -389,34 +413,12 @@ type cachedProtection struct {
 	at   time.Time
 }
 
-// contextIn reports whether name is one of the required contexts. GitHub
-// Actions reports check runs as "<workflow> / <job>" — the naming the
-// branch protection uses for its contexts.
-func contextIn(contexts []string, name string) bool {
-	for _, c := range contexts {
-		if c == name {
-			return true
-		}
-	}
-	return false
-}
-
 // rawCheck is a normalized check run or commit status while a summary is
 // being aggregated.
 type rawCheck struct {
 	name       string
 	status     string
 	conclusion string
-}
-
-// contextReported reports whether any check carries the given context.
-func contextReported(checks []rawCheck, name string) bool {
-	for _, c := range checks {
-		if c.name == name {
-			return true
-		}
-	}
-	return false
 }
 
 // MergeOptions controls a PR merge.
@@ -439,9 +441,9 @@ func (s *Service) MergePR(ctx context.Context, pr PRInfo, opts MergeOptions) (st
 	if opts.SHA != "" {
 		mergeOpts.SHA = opts.SHA
 	}
-	result, resp, err := s.client.PullRequests.Merge(ctx, s.cfg.Org, pr.Repo, pr.Number, "", mergeOpts)
+	result, _, err := s.client.PullRequests.Merge(ctx, s.cfg.Org, pr.Repo, pr.Number, "", mergeOpts)
 	if err != nil {
-		return "", handleResponse(resp, err, fmt.Sprintf("merge PR %s/%s#%d", s.cfg.Org, pr.Repo, pr.Number))
+		return "", handleResponse(err, fmt.Sprintf("merge PR %s/%s#%d", s.cfg.Org, pr.Repo, pr.Number))
 	}
 	if !result.GetMerged() {
 		return "", fmt.Errorf("merge of PR %s/%s#%d was not performed: %s",
@@ -464,9 +466,9 @@ func (s *Service) CreatePR(ctx context.Context, repo, base, head, title, body st
 		Base:  base,
 		Body:  &body,
 	}
-	pr, resp, err := s.client.PullRequests.Create(ctx, s.cfg.Org, repo, req)
+	pr, _, err := s.client.PullRequests.Create(ctx, s.cfg.Org, repo, req)
 	if err != nil {
-		return nil, handleResponse(resp, err, fmt.Sprintf("create PR in %s/%s", s.cfg.Org, repo))
+		return nil, handleResponse(err, fmt.Sprintf("create PR in %s/%s", s.cfg.Org, repo))
 	}
 	info := normalizePR(repo, pr)
 	if login, err := s.UserLogin(ctx); err == nil && login != "" {
@@ -480,20 +482,14 @@ func (s *Service) CreatePR(ctx context.Context, repo, base, head, title, body st
 
 // AddLabels adds labels to an issue/PR.
 func (s *Service) AddLabels(ctx context.Context, repo string, number int, labels []string) error {
-	_, resp, err := s.client.Issues.AddLabelsToIssue(ctx, s.cfg.Org, repo, number, labels)
-	if err != nil {
-		return handleResponse(resp, err, fmt.Sprintf("add labels to %s/%s#%d", s.cfg.Org, repo, number))
-	}
-	return nil
+	_, _, err := s.client.Issues.AddLabelsToIssue(ctx, s.cfg.Org, repo, number, labels)
+	return handleResponse(err, fmt.Sprintf("add labels to %s/%s#%d", s.cfg.Org, repo, number))
 }
 
 // Comment adds a comment to a PR.
 func (s *Service) Comment(ctx context.Context, repo string, number int, body string) error {
-	_, resp, err := s.client.Issues.CreateComment(ctx, s.cfg.Org, repo, number, github.IssueCommentRequest{
+	_, _, err := s.client.Issues.CreateComment(ctx, s.cfg.Org, repo, number, github.IssueCommentRequest{
 		Body: body,
 	})
-	if err != nil {
-		return handleResponse(resp, err, fmt.Sprintf("comment on %s/%s#%d", s.cfg.Org, repo, number))
-	}
-	return nil
+	return handleResponse(err, fmt.Sprintf("comment on %s/%s#%d", s.cfg.Org, repo, number))
 }

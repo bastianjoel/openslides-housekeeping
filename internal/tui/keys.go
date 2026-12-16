@@ -4,6 +4,7 @@ import (
 	"strings"
 
 	"charm.land/bubbles/v2/key"
+	"charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 )
 
@@ -181,71 +182,91 @@ func renderKeyHints(th Theme, bindings []key.Binding, width int) string {
 	}
 	sep := th.Dim.Render(" · ")
 	sepW := lipgloss.Width(sep)
-
 	helpHint := th.KeyCap.Render("?") + " " + th.KeyDesc.Render("help")
 	helpW := lipgloss.Width(helpHint)
 
-	var parts []string
-	used := 0
-	reserveHelp := helpW + sepW
-	for _, b := range bindings {
-		h := b.Help()
-		if h.Key == "" && h.Desc == "" {
-			continue
-		}
-		if h.Key == "?" {
-			continue
-		}
-		item := th.KeyCap.Render(h.Key) + " " + th.KeyDesc.Render(h.Desc)
-		w := lipgloss.Width(item)
-		needed := w
-		if len(parts) > 0 {
-			needed += sepW
-		}
-		if used+needed+reserveHelp > width {
-			break
-		}
-		parts = append(parts, item)
-		used += needed
-	}
+	parts, used := fitKeyHints(th, bindings, sepW, width-helpW-sepW)
 	if used+helpW <= width || len(parts) == 0 {
 		parts = append(parts, helpHint)
 	}
 	return clampLine(strings.Join(parts, sep), width)
 }
 
+func fitKeyHints(th Theme, bindings []key.Binding, sepW, budget int) ([]string, int) {
+	var parts []string
+	used := 0
+	for _, b := range bindings {
+		h := b.Help()
+		if (h.Key == "" && h.Desc == "") || h.Key == "?" {
+			continue
+		}
+		item := th.KeyCap.Render(h.Key) + " " + th.KeyDesc.Render(h.Desc)
+		needed := lipgloss.Width(item)
+		if len(parts) > 0 {
+			needed += sepW
+		}
+		if used+needed > budget {
+			break
+		}
+		parts = append(parts, item)
+		used += needed
+	}
+	return parts, used
+}
+
 // renderHelpSections renders categorized two-column keybinding help for the
 // ? overlay.
 func renderHelpSections(th Theme, width int, sections ...helpSection) string {
-	keyW := 0
-	for _, sec := range sections {
-		for _, b := range sec.Bindings {
-			if w := lipgloss.Width(b.Help().Key); w > keyW {
-				keyW = w
-			}
-		}
-	}
+	keyW := maxHelpKeyWidth(sections)
 	descW := max(12, width-keyW-6)
 
 	var out []string
-	for i, sec := range sections {
-		if len(sec.Bindings) == 0 {
-			continue
-		}
-		if i > 0 {
-			out = append(out, "")
-		}
-		if sec.Title != "" {
-			out = append(out, th.HeaderCell.Render(strings.ToUpper(sec.Title)))
-		}
-		for _, b := range sec.Bindings {
-			h := b.Help()
-			if h.Key == "" && h.Desc == "" {
-				continue
-			}
-			line := "  " + th.KeyCap.Render(cell(h.Key, keyW)) + "  " + clampLine(h.Desc, descW)
-			out = append(out, line)
-		}
+	for _, sec := range sections {
+		out = appendHelpSection(out, th, sec, keyW, descW)
 	}
 	return strings.Join(out, "\n")
+}
+
+func maxHelpKeyWidth(sections []helpSection) int {
+	keyW := 0
+	for _, sec := range sections {
+		for _, b := range sec.Bindings {
+			keyW = max(keyW, lipgloss.Width(b.Help().Key))
+		}
+	}
+	return keyW
+}
+
+func appendHelpSection(out []string, th Theme, sec helpSection, keyW, descW int) []string {
+	if len(sec.Bindings) == 0 {
+		return out
+	}
+	if len(out) > 0 {
+		out = append(out, "")
+	}
+	if sec.Title != "" {
+		out = append(out, th.HeaderCell.Render(strings.ToUpper(sec.Title)))
+	}
+	for _, b := range sec.Bindings {
+		h := b.Help()
+		if h.Key == "" && h.Desc == "" {
+			continue
+		}
+		out = append(out, "  "+th.KeyCap.Render(cell(h.Key, keyW))+"  "+clampLine(h.Desc, descW))
+	}
+	return out
+}
+
+type keyAction struct {
+	b  key.Binding
+	fn func() tea.Cmd
+}
+
+func dispatchKey(msg tea.KeyPressMsg, actions []keyAction) (tea.Cmd, bool) {
+	for _, a := range actions {
+		if key.Matches(msg, a.b) {
+			return a.fn(), true
+		}
+	}
+	return nil, false
 }

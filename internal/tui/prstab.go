@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"context"
 	"fmt"
 	"sort"
 	"strings"
@@ -252,189 +253,231 @@ func (t *prsTab) startReload() (*prsTab, tea.Cmd) {
 }
 
 func (t *prsTab) Update(msg tea.Msg, verbose bool) (Tab, tea.Cmd) {
+	if cmd, handled := t.handleAsyncMsg(msg, verbose); handled {
+		return t, cmd
+	}
+	switch msg := msg.(type) {
+	case tea.PasteMsg:
+		return t, t.handlePaste(msg)
+	case tea.MouseWheelMsg:
+		t.handleWheel(msg)
+		return t, nil
+	case tea.MouseClickMsg:
+		t.handleMouseClick(msg.Mouse())
+		return t, nil
+	case tea.KeyPressMsg:
+		return t, t.handleKey(msg)
+	}
+	return t, nil
+}
+
+func (t *prsTab) handleAsyncMsg(msg tea.Msg, verbose bool) (tea.Cmd, bool) {
 	switch msg := msg.(type) {
 	case prsStreamMsg:
 		nextCmd := streamChanCmd(msg.ch, func(m tea.Msg) tea.Msg {
 			return prsStreamMsg{ch: msg.ch, inner: m}
 		}, nil)
 		_, innerCmd := t.Update(msg.inner, verbose)
-		return t, tea.Batch(innerCmd, nextCmd)
-
+		return tea.Batch(innerCmd, nextCmd), true
 	case prsRepoMsg:
-		if msg.err != nil {
-			return t, setStatusCmd(fmt.Sprintf("update PRs of %s: %v", msg.repo, msg.err), true)
-		}
-		sel := t.selectedKey()
-		t.entries = replaceRepoEntries(t.entries, msg.repo, msg.entries)
-		t.restoreCursorByKey(sel)
-		return t, nil
-
+		return t.handleRepoMsg(msg), true
 	case prsLoadedMsg:
-		t.loading = false
-		if msg.err != nil {
-			t.err = msg.err.Error()
-			t.clampCursor()
-			return t, setStatusCmd("PR load failed: "+msg.err.Error(), true)
-		}
-		t.err = ""
-		t.fromCache = false
-		t.last = msg.at
-		t.clampCursor()
-		return t, nil
-
+		return t.handleLoadedMsg(msg), true
 	case mergeDoneMsg:
-		t.busy = ""
-		if msg.err != nil {
-			_, reloadCmd := t.startReload()
-			return t, tea.Batch(setStatusCmd(fmt.Sprintf("merge of %s#%d failed: %v", msg.repo, msg.number, msg.err), true), reloadCmd)
-		}
-		t.dropEntry(msg.repo, msg.number)
-		delete(t.marked, entryKey(msg.repo, msg.number))
-		t.clampCursor()
-		_, reloadCmd := t.startReload()
-		return t, tea.Batch(
-			setStatusCmd(fmt.Sprintf("merged %s/%s#%d (%s)", t.deps.Cfg.Org, msg.repo, msg.number, housekeeping.ShortSHA(msg.sha)), false),
-			dataMutatedCmd(false, true),
-			reloadCmd,
-		)
-
+		return t.handleMergeDone(msg), true
 	case bulkMergeDoneMsg:
-		t.busy = ""
-		t.removeMerged(msg.merged)
-		t.clampCursor()
-		_, reloadCmd := t.startReload()
-		var statusCmd tea.Cmd
-		if msg.failed > 0 {
-			statusCmd = setStatusCmd("bulk merge: "+msg.note, true)
-		} else {
-			statusCmd = setStatusCmd("merged "+msg.note, false)
-		}
-		var mutateCmd tea.Cmd
-		if len(msg.merged) > 0 {
-			mutateCmd = dataMutatedCmd(false, true)
-		}
-		return t, tea.Batch(statusCmd, mutateCmd, reloadCmd)
-
+		return t.handleBulkMergeDone(msg), true
 	case restartDoneMsg:
 		t.busy = ""
 		t.clampCursor()
 		_, reloadCmd := t.startReload()
-		return t, tea.Batch(setStatusCmd(msg.note, msg.failed > 0), reloadCmd)
-
+		return tea.Batch(setStatusCmd(msg.note, msg.failed > 0), reloadCmd), true
 	case prsActionCancelledMsg:
 		t.busy = ""
-		return t, nil
+		return nil, true
+	default:
+		return nil, false
+	}
+}
 
-	case tea.PasteMsg:
-		if t.filter.Active() {
-			var cmd tea.Cmd
-			t.filter, cmd = t.filter.Update(msg)
-			t.clampCursor()
-			return t, cmd
-		}
-		return t, nil
+func (t *prsTab) handleRepoMsg(msg prsRepoMsg) tea.Cmd {
+	if msg.err != nil {
+		return setStatusCmd(fmt.Sprintf("update PRs of %s: %v", msg.repo, msg.err), true)
+	}
+	sel := t.selectedKey()
+	t.entries = replaceRepoEntries(t.entries, msg.repo, msg.entries)
+	t.restoreCursorByKey(sel)
+	return nil
+}
 
-	case tea.MouseWheelMsg:
-		switch msg.Mouse().Button {
-		case tea.MouseWheelUp:
-			t.moveCursor(-1)
-		case tea.MouseWheelDown:
-			t.moveCursor(1)
-		}
-		return t, nil
+func (t *prsTab) handleLoadedMsg(msg prsLoadedMsg) tea.Cmd {
+	t.loading = false
+	if msg.err != nil {
+		t.err = msg.err.Error()
+		t.clampCursor()
+		return setStatusCmd("PR load failed: "+msg.err.Error(), true)
+	}
+	t.err = ""
+	t.fromCache = false
+	t.last = msg.at
+	t.clampCursor()
+	return nil
+}
 
-	case tea.MouseClickMsg:
-		return t, t.handleMouseClick(msg.Mouse())
+func (t *prsTab) handleMergeDone(msg mergeDoneMsg) tea.Cmd {
+	t.busy = ""
+	if msg.err != nil {
+		_, reloadCmd := t.startReload()
+		return tea.Batch(setStatusCmd(fmt.Sprintf("merge of %s#%d failed: %v", msg.repo, msg.number, msg.err), true), reloadCmd)
+	}
+	t.dropEntry(msg.repo, msg.number)
+	delete(t.marked, entryKey(msg.repo, msg.number))
+	t.clampCursor()
+	_, reloadCmd := t.startReload()
+	return tea.Batch(
+		setStatusCmd(fmt.Sprintf("merged %s/%s#%d (%s)", t.deps.Cfg.Org, msg.repo, msg.number, housekeeping.ShortSHA(msg.sha)), false),
+		dataMutatedCmd(false, true),
+		reloadCmd,
+	)
+}
 
-	case tea.KeyPressMsg:
-		if t.filter.Active() {
-			sel := t.selectedKey()
-			var cmd tea.Cmd
-			t.filter, cmd = t.filter.Update(msg)
-			t.restoreCursorByKey(sel)
-			return t, cmd
-		}
-		switch {
-		case key.Matches(msg, navKeys.Back):
+func (t *prsTab) handleBulkMergeDone(msg bulkMergeDoneMsg) tea.Cmd {
+	t.busy = ""
+	t.removeMerged(msg.merged)
+	t.clampCursor()
+	_, reloadCmd := t.startReload()
+	statusCmd := setStatusCmd("merged "+msg.note, false)
+	if msg.failed > 0 {
+		statusCmd = setStatusCmd("bulk merge: "+msg.note, true)
+	}
+	var mutateCmd tea.Cmd
+	if len(msg.merged) > 0 {
+		mutateCmd = dataMutatedCmd(false, true)
+	}
+	return tea.Batch(statusCmd, mutateCmd, reloadCmd)
+}
+
+func (t *prsTab) handlePaste(msg tea.PasteMsg) tea.Cmd {
+	if !t.filter.Active() {
+		return nil
+	}
+	var cmd tea.Cmd
+	t.filter, cmd = t.filter.Update(msg)
+	t.clampCursor()
+	return cmd
+}
+
+func (t *prsTab) handleWheel(msg tea.MouseWheelMsg) {
+	switch msg.Mouse().Button {
+	case tea.MouseWheelUp:
+		t.moveCursor(-1)
+	case tea.MouseWheelDown:
+		t.moveCursor(1)
+	}
+}
+
+func (t *prsTab) handleKey(msg tea.KeyPressMsg) tea.Cmd {
+	if t.filter.Active() {
+		sel := t.selectedKey()
+		var cmd tea.Cmd
+		t.filter, cmd = t.filter.Update(msg)
+		t.restoreCursorByKey(sel)
+		return cmd
+	}
+	if cmd, handled := t.handleNavKey(msg); handled {
+		return cmd
+	}
+	return t.handleActionKey(msg)
+}
+
+func (t *prsTab) handleNavKey(msg tea.KeyPressMsg) (tea.Cmd, bool) {
+	return dispatchKey(msg, []keyAction{
+		{navKeys.Back, func() tea.Cmd {
 			if t.filter.HasQuery() {
 				t.filter.Clear()
 				t.clampCursor()
 			}
-			return t, nil
-		case key.Matches(msg, navKeys.Filter):
-			return t, t.filter.Start()
-		case key.Matches(msg, navKeys.CycleFilter):
+			return nil
+		}},
+		{navKeys.Filter, t.filter.Start},
+		{navKeys.CycleFilter, func() tea.Cmd {
 			sel := t.selectedKey()
 			t.statusFlt = (t.statusFlt + 1) % 4
 			t.restoreCursorByKey(sel)
-			return t, setStatusCmd("PR filter: "+t.statusFlt.String(), false)
-		case key.Matches(msg, navKeys.Down):
-			t.moveCursor(1)
-			return t, nil
-		case key.Matches(msg, navKeys.Up):
-			t.moveCursor(-1)
-			return t, nil
-		case key.Matches(msg, navKeys.Top):
-			t.cursor = 0
-			t.clampCursor()
-			return t, nil
-		case key.Matches(msg, navKeys.Bottom):
+			return setStatusCmd("PR filter: "+t.statusFlt.String(), false)
+		}},
+		{navKeys.Down, func() tea.Cmd { t.moveCursor(1); return nil }},
+		{navKeys.Up, func() tea.Cmd { t.moveCursor(-1); return nil }},
+		{navKeys.Top, func() tea.Cmd { t.cursor = 0; t.clampCursor(); return nil }},
+		{navKeys.Bottom, func() tea.Cmd {
 			t.cursor = max(0, len(t.filteredEntries())-1)
 			t.clampCursor()
-			return t, nil
-		case key.Matches(msg, navKeys.PageDown):
-			t.moveCursor(max(1, t.lastViewH/2))
-			return t, nil
-		case key.Matches(msg, navKeys.PageUp):
-			t.moveCursor(-max(1, t.lastViewH/2))
-			return t, nil
-		case key.Matches(msg, navKeys.Refresh):
-			if t.loading {
-				return t, nil
-			}
-			_, cmd := t.startReload()
-			return t, cmd
-		case key.Matches(msg, navKeys.OpenBrowser):
-			if e, ok := t.selected(); ok && e.Info.URL != "" {
-				return t, openURLCmd(e.Info.URL)
-			}
-			return t, nil
-		case key.Matches(msg, prKeys.Expand):
-			if e, ok := t.selected(); ok {
-				k := entryKey(e.Info.Repo, e.Info.Number)
-				t.expanded[k] = !t.expanded[k]
-			}
-			return t, nil
-		case key.Matches(msg, prKeys.Collapse):
-			if e, ok := t.selected(); ok {
-				delete(t.expanded, entryKey(e.Info.Repo, e.Info.Number))
-			}
-			return t, nil
-		case key.Matches(msg, navKeys.Mark):
+			return nil
+		}},
+		{navKeys.PageDown, func() tea.Cmd { t.moveCursor(max(1, t.lastViewH/2)); return nil }},
+		{navKeys.PageUp, func() tea.Cmd { t.moveCursor(-max(1, t.lastViewH/2)); return nil }},
+	})
+}
+
+func (t *prsTab) handleActionKey(msg tea.KeyPressMsg) tea.Cmd {
+	cmd, _ := dispatchKey(msg, []keyAction{
+		{navKeys.Refresh, t.refreshCmd},
+		{navKeys.OpenBrowser, t.openBrowserCmd},
+		{prKeys.Expand, func() tea.Cmd { t.toggleSelectedExpand(); return nil }},
+		{prKeys.Collapse, func() tea.Cmd { t.collapseSelected(); return nil }},
+		{navKeys.Mark, func() tea.Cmd {
 			if e, ok := t.selected(); ok {
 				t.toggleMarked(e)
 			}
-			return t, nil
-		case key.Matches(msg, prKeys.MarkReady):
-			return t, t.toggleMarkAllReady()
-		case key.Matches(msg, navKeys.ClearMarks):
-			if len(t.marked) > 0 {
-				t.marked = map[string]bool{}
-				return t, setStatusCmd("selection cleared", false)
-			}
-			return t, nil
-		case key.Matches(msg, prKeys.Merge):
-			return t, t.requestMerge()
-		case key.Matches(msg, prKeys.Rerun):
-			return t, t.requestRestart()
-		}
-	}
-	return t, nil
+			return nil
+		}},
+		{prKeys.MarkReady, t.toggleMarkAllReady},
+		{navKeys.ClearMarks, t.clearMarksCmd},
+		{prKeys.Merge, t.requestMerge},
+		{prKeys.Rerun, t.requestRestart},
+	})
+	return cmd
 }
 
-func (t *prsTab) handleMouseClick(mouse tea.Mouse) tea.Cmd {
-	if mouse.Button != tea.MouseLeft {
+func (t *prsTab) refreshCmd() tea.Cmd {
+	if t.loading {
 		return nil
+	}
+	_, cmd := t.startReload()
+	return cmd
+}
+
+func (t *prsTab) openBrowserCmd() tea.Cmd {
+	if e, ok := t.selected(); ok && e.Info.URL != "" {
+		return openURLCmd(e.Info.URL)
+	}
+	return nil
+}
+
+func (t *prsTab) toggleSelectedExpand() {
+	if e, ok := t.selected(); ok {
+		k := entryKey(e.Info.Repo, e.Info.Number)
+		t.expanded[k] = !t.expanded[k]
+	}
+}
+
+func (t *prsTab) collapseSelected() {
+	if e, ok := t.selected(); ok {
+		delete(t.expanded, entryKey(e.Info.Repo, e.Info.Number))
+	}
+}
+
+func (t *prsTab) clearMarksCmd() tea.Cmd {
+	if len(t.marked) > 0 {
+		t.marked = map[string]bool{}
+		return setStatusCmd("selection cleared", false)
+	}
+	return nil
+}
+
+func (t *prsTab) handleMouseClick(mouse tea.Mouse) {
+	if mouse.Button != tea.MouseLeft {
+		return
 	}
 	rows, _ := t.buildDisplayLines(t.lastWidth)
 	// Row 0 = summary strip; optional filter bar = 1 row; header = 1 row.
@@ -442,31 +485,39 @@ func (t *prsTab) handleMouseClick(mouse tea.Mouse) tea.Cmd {
 	if t.filter.View(NewTheme(true), t.lastWidth) != "" {
 		topRows++
 	}
-	listY := mouse.Y - topRows
-	if listY < 0 {
-		return nil
+	if mouse.Y < topRows {
+		return
 	}
-	budget := max(1, t.lastViewH-topRows)
-	cursorLine := t.findCursorLine(rows)
-	start, end, above, _ := scrollWindow(len(rows), cursorLine, budget)
+	entryIdx, scrolledUp := t.clickedPREntry(rows, mouse.Y-topRows, max(1, t.lastViewH-topRows))
+	if scrolledUp {
+		t.moveCursor(-1)
+		return
+	}
+	if entryIdx < 0 {
+		return
+	}
+	if t.cursor == entryIdx {
+		e := t.filteredEntries()[t.cursor]
+		k := entryKey(e.Info.Repo, e.Info.Number)
+		t.expanded[k] = !t.expanded[k]
+		return
+	}
+	t.cursor = entryIdx
+}
+
+func (t *prsTab) clickedPREntry(rows []prDisplayRow, listY, budget int) (entryIdx int, scrollUp bool) {
+	start, end, above, _ := scrollWindow(len(rows), t.findCursorLine(rows), budget)
 	if above > 0 {
 		if listY == 0 {
-			t.moveCursor(-1)
-			return nil
+			return -1, true
 		}
 		listY--
 	}
 	idx := start + listY
-	if idx >= start && idx < end && idx < len(rows) && rows[idx].entryIdx >= 0 {
-		if t.cursor == rows[idx].entryIdx {
-			e := t.filteredEntries()[t.cursor]
-			k := entryKey(e.Info.Repo, e.Info.Number)
-			t.expanded[k] = !t.expanded[k]
-		} else {
-			t.cursor = rows[idx].entryIdx
-		}
+	if idx < start || idx >= end || idx >= len(rows) {
+		return -1, false
 	}
-	return nil
+	return rows[idx].entryIdx, false
 }
 
 func (t *prsTab) filteredEntries() []housekeeping.PRWithChecks {
@@ -709,22 +760,35 @@ func (t *prsTab) requestBulkMerge() tea.Cmd {
 	if t.busy != "" {
 		return setStatusCmd("already "+t.busy, true)
 	}
-	var entries []housekeeping.PRWithChecks
-	var blocked []string
-	for _, e := range t.markedEntries() {
-		if reason, mergeable := housekeeping.MergeBlocker(e); !mergeable {
-			blocked = append(blocked, fmt.Sprintf("%s#%d: %s", e.Info.Repo, e.Info.Number, reason))
-			continue
-		}
-		entries = append(entries, e)
-	}
+	entries, blocked := t.partitionMarkedMergeTargets()
 	if len(entries) == 0 {
 		return setStatusCmd("none of the marked PRs can be merged ("+strings.Join(blocked, "; ")+")", true)
 	}
 
-	eng := t.deps.Eng
-	ctx := t.deps.ctx()
-	send := t.deps.Send
+	lines := t.bulkMergeConfirmLines(entries, blocked)
+	t.busy = "merging"
+	return requestConfirmCmd(confirmRequest{
+		Title:        lines[0],
+		Body:         strings.Join(lines[1:], "\n"),
+		ConfirmLabel: "Merge",
+		Destructive:  true,
+		OnConfirm:    t.executeBulkMergeCmd(entries),
+		OnCancel:     func() tea.Msg { return prsActionCancelledMsg{} },
+	})
+}
+
+func (t *prsTab) partitionMarkedMergeTargets() (mergeable []housekeeping.PRWithChecks, blocked []string) {
+	for _, e := range t.markedEntries() {
+		if reason, ok := housekeeping.MergeBlocker(e); !ok {
+			blocked = append(blocked, fmt.Sprintf("%s#%d: %s", e.Info.Repo, e.Info.Number, reason))
+			continue
+		}
+		mergeable = append(mergeable, e)
+	}
+	return mergeable, blocked
+}
+
+func (t *prsTab) bulkMergeConfirmLines(entries []housekeeping.PRWithChecks, blocked []string) []string {
 	org := t.deps.Cfg.Org
 	prItems := make([]string, 0, len(entries))
 	for _, e := range entries {
@@ -734,35 +798,27 @@ func (t *prsTab) requestBulkMerge() tea.Cmd {
 	for _, b := range blocked {
 		lines = append(lines, "  – skipped "+b)
 	}
+	return lines
+}
 
-	run := func() tea.Msg {
+func (t *prsTab) executeBulkMergeCmd(entries []housekeeping.PRWithChecks) tea.Cmd {
+	eng := t.deps.Eng
+	ctx := t.deps.ctx()
+	send := t.deps.Send
+	org := t.deps.Cfg.Org
+	return func() tea.Msg {
 		var merged []housekeeping.PRWithChecks
-		failed := 0
 		var notes []string
+		failed := 0
 		for _, e := range entries {
-			label := fmt.Sprintf("merge %s#%d", e.Info.Repo, e.Info.Number)
-			if send != nil {
-				send(logActionMsg{label: label})
-			}
-			sha, err := eng.GitHub().MergePR(ctx, e.Info, ghserv.MergeOptions{SHA: e.Info.HeadSHA})
+			sha, err := mergeSinglePR(ctx, eng, send, e)
 			if err != nil {
 				failed++
 				notes = append(notes, fmt.Sprintf("%s#%d: %v", e.Info.Repo, e.Info.Number, err))
-				if send != nil {
-					send(logActionMsg{label: label, done: true, note: err.Error()})
-				}
 				continue
 			}
 			merged = append(merged, e)
 			notes = append(notes, fmt.Sprintf("%s/%s#%d (%s)", org, e.Info.Repo, e.Info.Number, housekeeping.ShortSHA(sha)))
-			if send != nil {
-				send(logActionMsg{label: label, done: true, ok: true})
-			}
-			eng.CleanupMergedBranch(ctx, e.Info, func(format string, args ...any) {
-				if send != nil {
-					send(logInfoMsg(fmt.Sprintf(format, args...)))
-				}
-			})
 		}
 		note := strings.Join(notes, ", ")
 		if failed > 0 {
@@ -770,15 +826,29 @@ func (t *prsTab) requestBulkMerge() tea.Cmd {
 		}
 		return bulkMergeDoneMsg{merged: merged, failed: failed, note: note}
 	}
-	t.busy = "merging"
-	return requestConfirmCmd(confirmRequest{
-		Title:        lines[0],
-		Body:         strings.Join(lines[1:], "\n"),
-		ConfirmLabel: "Merge",
-		Destructive:  true,
-		OnConfirm:    run,
-		OnCancel:     func() tea.Msg { return prsActionCancelledMsg{} },
+}
+
+func mergeSinglePR(ctx context.Context, eng *housekeeping.Engine, send func(tea.Msg), e housekeeping.PRWithChecks) (string, error) {
+	label := fmt.Sprintf("merge %s#%d", e.Info.Repo, e.Info.Number)
+	if send != nil {
+		send(logActionMsg{label: label})
+	}
+	sha, err := eng.GitHub().MergePR(ctx, e.Info, ghserv.MergeOptions{SHA: e.Info.HeadSHA})
+	if err != nil {
+		if send != nil {
+			send(logActionMsg{label: label, done: true, note: err.Error()})
+		}
+		return "", err
+	}
+	if send != nil {
+		send(logActionMsg{label: label, done: true, ok: true})
+	}
+	eng.CleanupMergedBranch(ctx, e.Info, func(format string, args ...any) {
+		if send != nil {
+			send(logInfoMsg(fmt.Sprintf(format, args...)))
+		}
 	})
+	return sha, nil
 }
 
 func (t *prsTab) restartTargets() []housekeeping.PRWithChecks {
@@ -799,9 +869,6 @@ func (t *prsTab) requestRestart() tea.Cmd {
 	if len(entries) == 0 {
 		return nil
 	}
-	eng := t.deps.Eng
-	ctx := t.deps.ctx()
-	send := t.deps.Send
 	org := t.deps.Cfg.Org
 	prItems := make([]string, 0, len(entries))
 	for _, e := range entries {
@@ -811,71 +878,91 @@ func (t *prsTab) requestRestart() tea.Cmd {
 		fmt.Sprintf("Restart failed pipelines of %d PR%s?", len(entries), plural(len(entries))),
 		prItems, 10)
 
-	run := func() tea.Msg {
-		var notes []string
-		restarted, failed, idle := 0, 0, 0
-		for _, e := range entries {
-			label := fmt.Sprintf("restart %s#%d", e.Info.Repo, e.Info.Number)
-			if send != nil {
-				send(logActionMsg{label: label})
-			}
-			runs, err := eng.GitHub().WorkflowRunsFor(ctx, e.Info.Repo, e.Info.HeadSHA)
-			if err != nil {
-				failed++
-				notes = append(notes, fmt.Sprintf("%s#%d: %v", e.Info.Repo, e.Info.Number, err))
-				if send != nil {
-					send(logActionMsg{label: label, done: true, note: err.Error()})
-				}
-				continue
-			}
-			n, prFailed := 0, 0
-			for _, run := range runs {
-				if !run.Failed() {
-					continue
-				}
-				if err := eng.GitHub().RerunFailedJobs(ctx, e.Info.Repo, run.ID); err != nil {
-					failed++
-					prFailed++
-					notes = append(notes, fmt.Sprintf("%s#%d %s: %v", e.Info.Repo, e.Info.Number, run.Name, err))
-					continue
-				}
-				restarted++
-				n++
-			}
-			if send != nil {
-				switch {
-				case n == 0 && prFailed == 0:
-					idle++
-					send(logActionMsg{label: label, done: true, ok: true, note: "no failures"})
-				case prFailed > 0:
-					send(logActionMsg{label: label, done: true, note: "partly failed"})
-				default:
-					send(logActionMsg{label: label, done: true, ok: true, note: fmt.Sprintf("%d run%s", n, plural(n))})
-				}
-			} else if n == 0 && prFailed == 0 {
-				idle++
-			}
-		}
-		note := fmt.Sprintf("restarted %d failed pipeline%s", restarted, plural(restarted))
-		if idle > 0 {
-			note += fmt.Sprintf(", %d PR%s without failures", idle, plural(idle))
-		}
-		if failed > 0 {
-			note = fmt.Sprintf("%s, %d failed: %s", note, failed, strings.Join(notes, "; "))
-		} else if restarted > 0 && len(notes) > 0 {
-			note += ": " + strings.Join(notes, ", ")
-		}
-		return restartDoneMsg{restarted: restarted, failed: failed, note: note}
-	}
 	t.busy = "restarting"
 	return requestConfirmCmd(confirmRequest{
 		Title:        lines[0],
 		Body:         strings.Join(lines[1:], "\n"),
 		ConfirmLabel: "Rerun",
 		Destructive:  false,
-		OnConfirm:    run,
+		OnConfirm:    t.executeRestartCmd(entries),
 		OnCancel:     func() tea.Msg { return prsActionCancelledMsg{} },
 	})
+}
+
+func (t *prsTab) executeRestartCmd(entries []housekeeping.PRWithChecks) tea.Cmd {
+	eng := t.deps.Eng
+	ctx := t.deps.ctx()
+	send := t.deps.Send
+	return func() tea.Msg {
+		var notes []string
+		restarted, failed, idle := 0, 0, 0
+		for _, e := range entries {
+			r, f, wasIdle, prNotes := restartPRFailedRuns(ctx, eng, send, e)
+			restarted += r
+			failed += f
+			if wasIdle {
+				idle++
+			}
+			notes = append(notes, prNotes...)
+		}
+		return restartDoneMsg{restarted: restarted, failed: failed, note: formatRestartSummary(restarted, failed, idle, notes)}
+	}
+}
+
+func restartPRFailedRuns(ctx context.Context, eng *housekeeping.Engine, send func(tea.Msg), e housekeeping.PRWithChecks) (restarted, failed int, idle bool, notes []string) {
+	label := fmt.Sprintf("restart %s#%d", e.Info.Repo, e.Info.Number)
+	if send != nil {
+		send(logActionMsg{label: label})
+	}
+	runs, err := eng.GitHub().WorkflowRunsFor(ctx, e.Info.Repo, e.Info.HeadSHA)
+	if err != nil {
+		if send != nil {
+			send(logActionMsg{label: label, done: true, note: err.Error()})
+		}
+		return 0, 1, false, []string{fmt.Sprintf("%s#%d: %v", e.Info.Repo, e.Info.Number, err)}
+	}
+	for _, run := range runs {
+		if !run.Failed() {
+			continue
+		}
+		if err := eng.GitHub().RerunFailedJobs(ctx, e.Info.Repo, run.ID); err != nil {
+			failed++
+			notes = append(notes, fmt.Sprintf("%s#%d %s: %v", e.Info.Repo, e.Info.Number, run.Name, err))
+			continue
+		}
+		restarted++
+	}
+	idle = restarted == 0 && failed == 0
+	logRestartAction(send, label, restarted, failed)
+	return restarted, failed, idle, notes
+}
+
+func logRestartAction(send func(tea.Msg), label string, restarted, failed int) {
+	if send == nil {
+		return
+	}
+	switch {
+	case restarted == 0 && failed == 0:
+		send(logActionMsg{label: label, done: true, ok: true, note: "no failures"})
+	case failed > 0:
+		send(logActionMsg{label: label, done: true, note: "partly failed"})
+	default:
+		send(logActionMsg{label: label, done: true, ok: true, note: fmt.Sprintf("%d run%s", restarted, plural(restarted))})
+	}
+}
+
+func formatRestartSummary(restarted, failed, idle int, notes []string) string {
+	note := fmt.Sprintf("restarted %d failed pipeline%s", restarted, plural(restarted))
+	if idle > 0 {
+		note += fmt.Sprintf(", %d PR%s without failures", idle, plural(idle))
+	}
+	if failed > 0 {
+		return fmt.Sprintf("%s, %d failed: %s", note, failed, strings.Join(notes, "; "))
+	}
+	if restarted > 0 && len(notes) > 0 {
+		return note + ": " + strings.Join(notes, ", ")
+	}
+	return note
 }
 
 type prDisplayRow struct {
@@ -903,55 +990,65 @@ func (t *prsTab) renderDisplayLines(th Theme, width int) ([]prDisplayRow, int) {
 	for i, e := range visible {
 		if e.Info.BaseRef != lastBase {
 			lastBase = e.Info.BaseRef
-			n := groupCount[e.Info.BaseRef]
-			label := fmt.Sprintf(" %s · %d PR%s", strings.ToUpper(e.Info.BaseRef), n, plural(n))
-			if len(rows) > 0 {
-				rows = append(rows, prDisplayRow{text: "", entryIdx: -1})
-			}
-			rows = append(rows, prDisplayRow{text: th.GroupHeader.Render(clampLine(label, width)), entryIdx: -1})
+			rows = appendPRGroupHeader(rows, th, e.Info.BaseRef, groupCount[e.Info.BaseRef], width)
 		}
-
 		isSelected := i == t.cursor
-		expanded := t.expanded[entryKey(e.Info.Repo, e.Info.Number)]
-		marker := "  "
 		if isSelected {
 			cursorLine = len(rows)
-			if expanded {
-				marker = th.Cursor.Render("▾ ")
-			} else {
-				marker = th.Cursor.Render("▸ ")
-			}
 		}
-		flag := "  "
-		if t.marked[entryKey(e.Info.Repo, e.Info.Number)] {
-			flag = th.Accent.Render("● ")
-		}
-
-		checks := clampLine(checksLabel(th, e.Checks), checksW)
-		line := " " + row(
-			marker+flag,
-			cell(e.Info.Repo, repoW),
-			cell(fmt.Sprintf("#%d", e.Info.Number), 6),
-			cell(e.Info.Title, titleW),
-			checks,
-		)
-		if isSelected {
-			line = th.ActiveRow.Render(padRight(line, width))
-		} else {
-			line = clampLine(line, width)
-		}
-		rows = append(rows, prDisplayRow{text: line, entryIdx: i, isCursor: isSelected})
-
+		expanded := t.expanded[entryKey(e.Info.Repo, e.Info.Number)]
+		marked := t.marked[entryKey(e.Info.Repo, e.Info.Number)]
+		rows = append(rows, renderPRRow(th, e, i, isSelected, expanded, marked, repoW, titleW, checksW, width))
 		if expanded {
-			for _, dl := range prDetailLines(th, e, width) {
-				rows = append(rows, prDisplayRow{text: dl, entryIdx: -1})
-			}
-			for _, cl := range checkDetailLines(th, e.Checks, width) {
-				rows = append(rows, prDisplayRow{text: cl, entryIdx: -1})
-			}
+			rows = appendPRExpandedLines(rows, th, e, width)
 		}
 	}
 	return rows, cursorLine
+}
+
+func appendPRGroupHeader(rows []prDisplayRow, th Theme, baseRef string, count, width int) []prDisplayRow {
+	if len(rows) > 0 {
+		rows = append(rows, prDisplayRow{text: "", entryIdx: -1})
+	}
+	label := fmt.Sprintf(" %s · %d PR%s", strings.ToUpper(baseRef), count, plural(count))
+	return append(rows, prDisplayRow{text: th.GroupHeader.Render(clampLine(label, width)), entryIdx: -1})
+}
+
+func renderPRRow(th Theme, e housekeeping.PRWithChecks, idx int, isSelected, expanded, marked bool, repoW, titleW, checksW, width int) prDisplayRow {
+	marker := "  "
+	if isSelected {
+		marker = th.Cursor.Render("▸ ")
+		if expanded {
+			marker = th.Cursor.Render("▾ ")
+		}
+	}
+	flag := "  "
+	if marked {
+		flag = th.Accent.Render("● ")
+	}
+	line := " " + row(
+		marker+flag,
+		cell(e.Info.Repo, repoW),
+		cell(fmt.Sprintf("#%d", e.Info.Number), 6),
+		cell(e.Info.Title, titleW),
+		clampLine(checksLabel(th, e.Checks), checksW),
+	)
+	if isSelected {
+		line = th.ActiveRow.Render(padRight(line, width))
+	} else {
+		line = clampLine(line, width)
+	}
+	return prDisplayRow{text: line, entryIdx: idx, isCursor: isSelected}
+}
+
+func appendPRExpandedLines(rows []prDisplayRow, th Theme, e housekeeping.PRWithChecks, width int) []prDisplayRow {
+	for _, dl := range prDetailLines(th, e, width) {
+		rows = append(rows, prDisplayRow{text: dl, entryIdx: -1})
+	}
+	for _, cl := range checkDetailLines(th, e.Checks, width) {
+		rows = append(rows, prDisplayRow{text: cl, entryIdx: -1})
+	}
+	return rows
 }
 
 func (t *prsTab) findCursorLine(rows []prDisplayRow) int {
@@ -967,51 +1064,24 @@ func (t *prsTab) View(th Theme, width, height int) string {
 	t.lastWidth = width
 	t.lastViewH = height
 
-	if t.loading && len(t.entries) == 0 {
-		return paddedMessage(th, width, height, "loading update PRs…")
-	}
-	if t.err != "" && len(t.entries) == 0 {
-		return emptyState(th, width, height, th.Err.Render("✗"), "Failed to load PRs: "+t.err, "press r to retry")
-	}
-	if len(t.entries) == 0 {
-		return emptyState(th, width, height, th.OK.Render("✓"), "No open update PRs", "everything is merged and clean")
+	if placeholder, empty := t.emptyPlaceholder(th, width, height); empty {
+		return placeholder
 	}
 
-	summary := t.renderSummaryStrip(th, width)
-	fltLine := t.filter.View(th, width)
-
-	visible := t.filteredEntries()
-	if len(visible) == 0 {
-		var top []string
-		top = append(top, summary)
-		if fltLine != "" {
-			top = append(top, fltLine)
-		}
-		used := len(top)
-		body := emptyState(th, width, max(1, height-used), th.Dim.Render("∅"), "No PRs match the current filter", "press f to change status filter or esc to clear search")
+	top := []string{t.renderSummaryStrip(th, width)}
+	if fltLine := t.filter.View(th, width); fltLine != "" {
+		top = append(top, fltLine)
+	}
+	if len(t.filteredEntries()) == 0 {
+		body := emptyState(th, width, max(1, height-len(top)), th.Dim.Render("∅"), "No PRs match the current filter", "press f to change status filter or esc to clear search")
 		return fitLines(strings.Join(top, "\n")+"\n"+body, height)
 	}
 
-	repoW, titleW, checksW := prsColumns(max(40, width))
-	header := " " + row(
-		th.HeaderCell.Render(cell("", 4)),
-		th.HeaderCell.Render(cell("REPO", repoW)),
-		th.HeaderCell.Render(cell("#", 6)),
-		th.HeaderCell.Render(cell("TITLE", titleW)),
-		th.HeaderCell.Render(cell("CHECKS", checksW)),
-	)
-
-	var out []string
-	out = append(out, summary)
-	if fltLine != "" {
-		out = append(out, fltLine)
-	}
-	out = append(out, clampLine(header, width))
-
+	out := make([]string, 0, len(top)+1)
+	out = append(out, top...)
+	out = append(out, clampLine(prsTableHeader(th, width), width))
 	rows, cursorLine := t.renderDisplayLines(th, width)
-	budget := max(1, height-len(out))
-	start, end, above, below := scrollWindow(len(rows), cursorLine, budget)
-
+	start, end, above, below := scrollWindow(len(rows), cursorLine, max(1, height-len(out)))
 	if above > 0 {
 		out = append(out, th.Dim.Render(fmt.Sprintf("  ▴ %d more above", above)))
 	}
@@ -1022,6 +1092,30 @@ func (t *prsTab) View(th Theme, width, height int) string {
 		out = append(out, th.Dim.Render(fmt.Sprintf("  ▾ %d more below", below)))
 	}
 	return fitLines(strings.Join(out, "\n"), height)
+}
+
+func (t *prsTab) emptyPlaceholder(th Theme, width, height int) (string, bool) {
+	switch {
+	case t.loading && len(t.entries) == 0:
+		return paddedMessage(th, width, height, "loading update PRs…"), true
+	case t.err != "" && len(t.entries) == 0:
+		return emptyState(th, width, height, th.Err.Render("✗"), "Failed to load PRs: "+t.err, "press r to retry"), true
+	case len(t.entries) == 0:
+		return emptyState(th, width, height, th.OK.Render("✓"), "No open update PRs", "everything is merged and clean"), true
+	default:
+		return "", false
+	}
+}
+
+func prsTableHeader(th Theme, width int) string {
+	repoW, titleW, checksW := prsColumns(max(40, width))
+	return " " + row(
+		th.HeaderCell.Render(cell("", 4)),
+		th.HeaderCell.Render(cell("REPO", repoW)),
+		th.HeaderCell.Render(cell("#", 6)),
+		th.HeaderCell.Render(cell("TITLE", titleW)),
+		th.HeaderCell.Render(cell("CHECKS", checksW)),
+	)
 }
 
 func (t *prsTab) renderSummaryStrip(th Theme, width int) string {

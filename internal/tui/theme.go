@@ -54,11 +54,16 @@ type Theme struct {
 // terminal backgrounds. Monochrome/NO_COLOR/TERM=dumb terminals still preserve
 // hierarchy via bold weight, reverse video, and explicit status symbols.
 func NewTheme(isDark bool) Theme {
+	t := newThemeColors(isDark)
+	initThemeStyles(&t)
+	return t
+}
+
+func newThemeColors(isDark bool) Theme {
 	pick := func(light, dark string) color.Color {
 		return lipgloss.LightDark(isDark)(lipgloss.Color(light), lipgloss.Color(dark))
 	}
-
-	t := Theme{
+	return Theme{
 		IsDark:       isDark,
 		ColorOK:      pick("#1a7f37", "70"),
 		ColorWarn:    pick("#9a6700", "214"),
@@ -71,7 +76,9 @@ func NewTheme(isDark bool) Theme {
 		ColorOverlay: pick("#f6f8fa", "235"),
 		ColorOnBtn:   pick("#ffffff", "255"),
 	}
+}
 
+func initThemeStyles(t *Theme) {
 	t.Brand = lipgloss.NewStyle().Bold(true).Foreground(t.ColorBrand)
 	t.TabActive = lipgloss.NewStyle().Bold(true).Foreground(t.ColorAccent).Underline(true)
 	t.TabInactive = lipgloss.NewStyle().Foreground(t.ColorDim)
@@ -88,37 +95,13 @@ func NewTheme(isDark bool) Theme {
 	t.Err = lipgloss.NewStyle().Foreground(t.ColorErr)
 	t.KeyCap = lipgloss.NewStyle().Bold(true).Foreground(t.ColorAccent)
 	t.KeyDesc = lipgloss.NewStyle().Foreground(t.ColorDim)
-	t.ModalBox = lipgloss.NewStyle().
-		Border(lipgloss.RoundedBorder()).
-		BorderForeground(t.ColorAccent).
-		Padding(1, 2)
-	t.ModalDangerBox = lipgloss.NewStyle().
-		Border(lipgloss.RoundedBorder()).
-		BorderForeground(t.ColorErr).
-		Padding(1, 2)
-	t.BtnActive = lipgloss.NewStyle().
-		Bold(true).
-		Foreground(t.ColorOnBtn).
-		Background(t.ColorAccent).
-		Padding(0, 2)
-	t.BtnDangerActive = lipgloss.NewStyle().
-		Bold(true).
-		Foreground(t.ColorOnBtn).
-		Background(t.ColorErr).
-		Padding(0, 2)
-	t.BtnInactive = lipgloss.NewStyle().
-		Foreground(t.ColorDim).
-		Background(t.ColorSurface).
-		Padding(0, 2)
-	t.FilterPill = lipgloss.NewStyle().
-		Foreground(t.ColorAccent).
-		Background(t.ColorSurface).
-		Padding(0, 1)
-	t.WarnPill = lipgloss.NewStyle().
-		Bold(true).
-		Foreground(t.ColorWarn)
-
-	return t
+	t.ModalBox = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(t.ColorAccent).Padding(1, 2)
+	t.ModalDangerBox = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(t.ColorErr).Padding(1, 2)
+	t.BtnActive = lipgloss.NewStyle().Bold(true).Foreground(t.ColorOnBtn).Background(t.ColorAccent).Padding(0, 2)
+	t.BtnDangerActive = lipgloss.NewStyle().Bold(true).Foreground(t.ColorOnBtn).Background(t.ColorErr).Padding(0, 2)
+	t.BtnInactive = lipgloss.NewStyle().Foreground(t.ColorDim).Background(t.ColorSurface).Padding(0, 2)
+	t.FilterPill = lipgloss.NewStyle().Foreground(t.ColorAccent).Background(t.ColorSurface).Padding(0, 1)
+	t.WarnPill = lipgloss.NewStyle().Bold(true).Foreground(t.ColorWarn)
 }
 
 // cell truncates or pads s to exactly w terminal display columns using
@@ -206,7 +189,7 @@ func wrapText(s string, width int) string {
 		return s
 	}
 	var out []string
-	for _, para := range strings.Split(s, "\n") {
+	for para := range strings.SplitSeq(s, "\n") {
 		if strings.TrimSpace(para) == "" {
 			out = append(out, "")
 			continue

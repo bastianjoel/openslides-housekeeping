@@ -132,43 +132,43 @@ func checkDetailLines(th Theme, summary *ghserv.CheckSummary, width int) []strin
 	sort.SliceStable(details, func(i, j int) bool {
 		return checkRank(details[i], summary.Required) < checkRank(details[j], summary.Required)
 	})
-
-	nameWidth := max(12, width-30)
-
-	var out []string
-	for _, d := range details {
-		icon := th.Warn.Render("◐")
-		label := d.Status
-		if label == "" {
-			label = "queued"
-		}
-		if d.Status == "completed" {
-			switch d.Conclusion {
-			case "success", "skipped", "neutral":
-				icon = th.OK.Render("✓")
-			default:
-				icon = th.Err.Render("✗")
-			}
-			label = d.Conclusion
-		}
-		if summary.Required {
-			tag := "optional"
-			if d.Required {
-				tag = "required"
-			}
-			label += " (" + tag + ")"
-		}
-		name := d.Name
-		if name == "" {
-			name = "(unnamed)"
-		}
-		line := "        " + icon + " " + cell(name, nameWidth) + " " + th.Dim.Render(label)
-		out = append(out, clampLine(line, width))
+	if len(details) == 0 {
+		return []string{th.Dim.Render("        (no checks reported)")}
 	}
-	if len(out) == 0 {
-		out = append(out, th.Dim.Render("        (no checks reported)"))
+	nameWidth := max(12, width-30)
+	out := make([]string, 0, len(details))
+	for _, d := range details {
+		out = append(out, formatCheckDetailLine(th, d, summary.Required, nameWidth, width))
 	}
 	return out
+}
+
+func formatCheckDetailLine(th Theme, d ghserv.CheckDetail, requiredKnown bool, nameWidth, width int) string {
+	icon := th.Warn.Render("◐")
+	label := d.Status
+	if label == "" {
+		label = "queued"
+	}
+	if d.Status == "completed" {
+		icon = th.Err.Render("✗")
+		if d.Conclusion == "success" || d.Conclusion == "skipped" || d.Conclusion == "neutral" {
+			icon = th.OK.Render("✓")
+		}
+		label = d.Conclusion
+	}
+	if requiredKnown {
+		tag := "optional"
+		if d.Required {
+			tag = "required"
+		}
+		label += " (" + tag + ")"
+	}
+	name := d.Name
+	if name == "" {
+		name = "(unnamed)"
+	}
+	line := "        " + icon + " " + cell(name, nameWidth) + " " + th.Dim.Render(label)
+	return clampLine(line, width)
 }
 
 // checkRank orders check details: running first, then failed, then passed.

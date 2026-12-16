@@ -205,22 +205,24 @@ func (l *activityLog) filteredLines() []logLine {
 	}
 	out := make([]logLine, 0, len(l.lines))
 	for _, ln := range l.lines {
-		switch l.filter {
-		case logFilterActions:
-			if ln.kind == logAction || ln.kind == logInfo {
-				out = append(out, ln)
-			}
-		case logFilterAPI:
-			if ln.kind == logRequest {
-				out = append(out, ln)
-			}
-		case logFilterErrors:
-			if !ln.active && ln.kind != logInfo && !ln.ok {
-				out = append(out, ln)
-			}
+		if ln.matchesFilter(l.filter) {
+			out = append(out, ln)
 		}
 	}
 	return out
+}
+
+func (l logLine) matchesFilter(f logFilter) bool {
+	switch f {
+	case logFilterActions:
+		return l.kind == logAction || l.kind == logInfo
+	case logFilterAPI:
+		return l.kind == logRequest
+	case logFilterErrors:
+		return !l.active && l.kind != logInfo && !l.ok
+	default:
+		return true
+	}
 }
 
 // requestNote describes the outcome of a finished request.
@@ -254,20 +256,8 @@ func (l *activityLog) activeCount() int {
 // paneHeight returns the height of the activity drawer (header included):
 // enough for the recent lines, capped at half the available content height.
 func (l *activityLog) paneHeight(avail int) int {
-	h := len(l.lines) + 2
-	if h > 12 {
-		h = 12
-	}
-	if h < 4 {
-		h = 4
-	}
-	if half := avail / 2; h > half {
-		h = half
-	}
-	if h < 3 {
-		h = 3
-	}
-	return h
+	h := clampInt(len(l.lines)+2, 4, 12)
+	return max(3, min(h, avail/2))
 }
 
 // Update handles navigation, filtering, clearing, and mouse wheel events when
@@ -311,8 +301,16 @@ func (l *activityLog) View(th Theme, width, height int, spinnerFrame string) str
 	if height <= 0 || width <= 0 {
 		return ""
 	}
-	inner := max(10, width-2)
+	header := l.renderHeader(th, width)
+	vpView := l.renderViewport(th, max(10, width-2), max(1, height-1), spinnerFrame)
+	var vpLines []string
+	for ln := range strings.SplitSeq(vpView, "\n") {
+		vpLines = append(vpLines, clampLine(" "+ln, width))
+	}
+	return fitLines(header+"\n"+strings.Join(vpLines, "\n"), height)
+}
 
+func (l *activityLog) renderHeader(th Theme, width int) string {
 	title := fmt.Sprintf("Activity (%d)", len(l.lines))
 	if n := l.activeCount(); n > 0 {
 		title = fmt.Sprintf("Activity · %d in flight", n)
@@ -320,31 +318,27 @@ func (l *activityLog) View(th Theme, width, height int, spinnerFrame string) str
 	if l.filter != logFilterAll {
 		title += " · " + l.filter.String()
 	}
-	if l.focused {
-		title = th.Accent.Bold(true).Render("● " + title)
-	} else {
-		title = th.HeaderCell.Render(title)
-	}
 
 	hints := th.Dim.Render("[V focus · f filter · c clear · v close]")
+	hair := th.Hairline
+	styledTitle := th.HeaderCell.Render(title)
 	if l.focused {
+		styledTitle = th.Accent.Bold(true).Render("● " + title)
 		hints = th.Accent.Render("[focused: j/k scroll · f filter · c clear · esc/V exit]")
-	}
-	headerLeft := " " + title + " "
-	headerW := lipglossWidth(headerLeft) + lipglossWidth(hints) + 1
-	var header string
-	if headerW <= width {
-		fill := strings.Repeat("─", max(1, width-headerW))
-		hair := th.Hairline
-		if l.focused {
-			hair = th.Accent
-		}
-		header = headerLeft + hair.Render(fill) + " " + hints
-	} else {
-		header = clampLine(headerLeft+th.Hairline.Render(strings.Repeat("─", max(0, width-lipglossWidth(headerLeft)))), width)
+		hair = th.Accent
 	}
 
-	bodyHeight := max(1, height-1)
+	headerLeft := " " + styledTitle + " "
+	headerW := lipglossWidth(headerLeft) + lipglossWidth(hints) + 1
+	if headerW <= width {
+		fill := strings.Repeat("─", max(1, width-headerW))
+		return headerLeft + hair.Render(fill) + " " + hints
+	}
+	fill := strings.Repeat("─", max(0, width-lipglossWidth(headerLeft)))
+	return clampLine(headerLeft+th.Hairline.Render(fill), width)
+}
+
+func (l *activityLog) renderViewport(th Theme, inner, bodyHeight int, spinnerFrame string) string {
 	l.vp.SetWidth(inner)
 	l.vp.SetHeight(bodyHeight)
 
@@ -367,12 +361,7 @@ func (l *activityLog) View(th Theme, width, height int, spinnerFrame string) str
 	if l.followTail {
 		l.vp.GotoBottom()
 	}
-
-	var vpLines []string
-	for _, ln := range strings.Split(l.vp.View(), "\n") {
-		vpLines = append(vpLines, clampLine(" "+ln, width))
-	}
-	return fitLines(header+"\n"+strings.Join(vpLines, "\n"), height)
+	return l.vp.View()
 }
 
 func formatLogLine(th Theme, line logLine, width int, spinnerFrame string) string {

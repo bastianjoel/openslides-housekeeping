@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"sync"
 
 	"github.com/OpenSlides/openslides-housekeeping/internal/askpass"
 	"github.com/OpenSlides/openslides-housekeeping/internal/ghserv"
@@ -113,90 +112,89 @@ func (e *Engine) PlanSync(ctx context.Context, req SyncRequest, report *BranchRe
 		}
 	}
 
-	plan := &SyncPlan{Branch: req.Branch}
+	goTarget, metaTarget, err := e.resolveSyncTargets(ctx, req, report)
+	if err != nil {
+		return nil, err
+	}
 
-	// Resolve targets. An explicitly requested target that cannot be
-	// resolved is an error; the automatic targets are best effort.
+	plan := &SyncPlan{Branch: req.Branch}
+	combined := map[string]bool{}
+	if req.Combined {
+		combined = appendCombinedSyncItems(plan, req.Branch, report, goTarget, metaTarget)
+	}
+	appendSingleSyncItems(plan, req.Branch, report, combined, goTarget, metaTarget)
+
+	forEachBounded(plan.Items, 6, func(i int, _ SyncItem) {
+		e.fillSkipAndUpdate(ctx, &plan.Items[i])
+	})
+	return plan, nil
+}
+
+func (e *Engine) resolveSyncTargets(ctx context.Context, req SyncRequest, report *BranchReport) (string, string, error) {
+	// An explicitly requested target that cannot be resolved is an error;
+	// automatic targets are best effort.
 	goTarget, goErr := e.resolveTarget(ctx, e.cfg.GoRepo, req.GoTarget, report.TargetGo)
 	if req.GoTarget != "" && goErr != nil {
-		return nil, goErr
+		return "", "", goErr
 	}
 	metaTarget, metaErr := e.resolveTarget(ctx, e.cfg.MetaRepo, req.MetaTarget, report.TargetMeta)
 	if req.MetaTarget != "" && metaErr != nil {
-		return nil, metaErr
+		return "", "", metaErr
 	}
+	return goTarget, metaTarget, nil
+}
 
-	// Combined mode: a repo that lags on both pins becomes one item with
-	// kind go+meta; its individual pins are skipped in the loop below.
-	combined := map[string]bool{} // service -> handled as combined item
-	if req.Combined {
-		for _, goPin := range report.GoPins {
-			if SHAEquals(goPin.SHA, goTarget) || goTarget == "" {
-				continue
-			}
-			metaPin := findMetaPin(report.MetaPins, goPin.Service)
-			if metaPin == nil || SHAEquals(metaPin.SHA, metaTarget) || metaTarget == "" {
-				continue
-			}
-			item := SyncItem{
-				Repo:        goPin.Service,
-				Branch:      req.Branch,
-				Kind:        PinGoMeta,
-				Current:     goPin.SHA,
-				Target:      goTarget,
-				MetaCurrent: metaPin.SHA,
-				MetaTarget:  metaTarget,
-				HeadBranch:  headBranchFor(PinGoMeta, req.Branch),
-				Action:      ActionCreatePR,
-			}
-			plan.Items = append(plan.Items, item)
-			combined[goPin.Service] = true
-		}
+func appendCombinedSyncItems(plan *SyncPlan, branch string, report *BranchReport, goTarget, metaTarget string) map[string]bool {
+	combined := map[string]bool{}
+	if goTarget == "" || metaTarget == "" {
+		return combined
 	}
-
-	// Build items for every pin that diverges from its target.
-	for _, pin := range append(append([]Pin{}, report.GoPins...), report.MetaPins...) {
-		if combined[pin.Service] {
-			continue // covered by the combined item
-		}
-		kind := pin.Kind
-		target := goTarget
-		if kind == PinMeta {
-			target = metaTarget
-		}
-		if target == "" {
+	for _, goPin := range report.GoPins {
+		if SHAEquals(goPin.SHA, goTarget) {
 			continue
 		}
-		if SHAEquals(pin.SHA, target) {
-			continue // already aligned
+		metaPin := findMetaPin(report.MetaPins, goPin.Service)
+		if metaPin == nil || SHAEquals(metaPin.SHA, metaTarget) {
+			continue
 		}
+		plan.Items = append(plan.Items, SyncItem{
+			Repo:        goPin.Service,
+			Branch:      branch,
+			Kind:        PinGoMeta,
+			Current:     goPin.SHA,
+			Target:      goTarget,
+			MetaCurrent: metaPin.SHA,
+			MetaTarget:  metaTarget,
+			HeadBranch:  headBranchFor(PinGoMeta, branch),
+			Action:      ActionCreatePR,
+		})
+		combined[goPin.Service] = true
+	}
+	return combined
+}
 
-		item := SyncItem{
-			Repo:       pin.Service,
-			Branch:     req.Branch,
-			Kind:       kind,
-			Current:    pin.SHA,
-			Target:     target,
-			HeadBranch: headBranchFor(kind, req.Branch),
-			Action:     ActionCreatePR,
+func appendSingleSyncItems(plan *SyncPlan, branch string, report *BranchReport, combined map[string]bool, goTarget, metaTarget string) {
+	appendPins := func(pins []Pin, target string) {
+		if target == "" {
+			return
 		}
-		plan.Items = append(plan.Items, item)
+		for _, pin := range pins {
+			if combined[pin.Service] || SHAEquals(pin.SHA, target) {
+				continue
+			}
+			plan.Items = append(plan.Items, SyncItem{
+				Repo:       pin.Service,
+				Branch:     branch,
+				Kind:       pin.Kind,
+				Current:    pin.SHA,
+				Target:     target,
+				HeadBranch: headBranchFor(pin.Kind, branch),
+				Action:     ActionCreatePR,
+			})
+		}
 	}
-
-	var wg sync.WaitGroup
-	sem := make(chan struct{}, 6)
-	for i := range plan.Items {
-		wg.Add(1)
-		go func(item *SyncItem) {
-			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-			e.fillSkipAndUpdate(ctx, item)
-		}(&plan.Items[i])
-	}
-	wg.Wait()
-
-	return plan, nil
+	appendPins(report.GoPins, goTarget)
+	appendPins(report.MetaPins, metaTarget)
 }
 
 // fillSkipAndUpdate resolves the availability of the item's base branch and
@@ -360,27 +358,9 @@ func (e *Engine) executeItem(ctx context.Context, item SyncItem, opts SyncOption
 		return SyncResult{}, err
 	}
 
-	switch item.Kind {
-	case PinGo:
-		if err := e.updateGoPin(ctx, cloneDir, item, opts); err != nil {
-			return SyncResult{}, err
-		}
-	case PinMeta:
-		if err := e.updateMetaPin(ctx, cloneDir, item, opts); err != nil {
-			return SyncResult{}, err
-		}
-	case PinGoMeta:
-		if err := e.updateGoPin(ctx, cloneDir, item, opts); err != nil {
-			return SyncResult{}, err
-		}
-		if err := e.updateMetaPin(ctx, cloneDir, item, opts); err != nil {
-			return SyncResult{}, err
-		}
-	default:
-		return SyncResult{}, fmt.Errorf("unknown pin kind %q", item.Kind)
+	if err := e.applyPinUpdates(ctx, cloneDir, item, opts); err != nil {
+		return SyncResult{}, err
 	}
-
-	// Nothing changed? Then the repo is already up to date.
 	clean, err := gitClean(ctx, cloneDir)
 	if err != nil {
 		return SyncResult{}, err
@@ -390,33 +370,60 @@ func (e *Engine) executeItem(ctx context.Context, item SyncItem, opts SyncOption
 		return SyncResult{Item: item, OK: true, Message: "already up to date"}, nil
 	}
 
-	commitMsg := "Update openslides-go"
+	if err := commitPinChanges(ctx, cloneDir, item.Kind, opts); err != nil {
+		return SyncResult{}, err
+	}
+	forkOwner, prHead, err := e.pushSyncBranch(ctx, cloneDir, url, item, opts)
+	if err != nil {
+		return SyncResult{}, err
+	}
+	return e.publishSyncPR(ctx, item, forkOwner, prHead, opts)
+}
+
+func (e *Engine) applyPinUpdates(ctx context.Context, cloneDir string, item SyncItem, opts SyncOptions) error {
 	switch item.Kind {
+	case PinGo:
+		return e.updateGoPin(ctx, cloneDir, item, opts)
+	case PinMeta:
+		return e.updateMetaPin(ctx, cloneDir, item, opts)
+	case PinGoMeta:
+		if err := e.updateGoPin(ctx, cloneDir, item, opts); err != nil {
+			return err
+		}
+		return e.updateMetaPin(ctx, cloneDir, item, opts)
+	default:
+		return fmt.Errorf("unknown pin kind %q", item.Kind)
+	}
+}
+
+func commitPinChanges(ctx context.Context, cloneDir string, kind PinKind, opts SyncOptions) error {
+	commitMsg := "Update openslides-go"
+	switch kind {
 	case PinMeta:
 		commitMsg = "Update meta repository"
 	case PinGoMeta:
 		commitMsg = "Update openslides-go and meta repository"
 	}
 	if _, err := runGit(ctx, cloneDir, opts, "add", "-A"); err != nil {
-		return SyncResult{}, err
+		return err
 	}
 	if _, err := runGit(ctx, cloneDir, opts, "commit", "-m", commitMsg); err != nil {
-		return SyncResult{}, fmt.Errorf("git commit: %w (is git user.name/user.email configured?)", err)
+		return fmt.Errorf("git commit: %w (is git user.name/user.email configured?)", err)
 	}
+	return nil
+}
 
+func (e *Engine) pushSyncBranch(ctx context.Context, cloneDir, originURL string, item SyncItem, opts SyncOptions) (forkOwner, prHead string, err error) {
 	// Push target: the user's fork by default, so the PR is opened from
 	// fork:branch. Fall back to the upstream repo when fork PRs are off.
-	pushRemote := "origin"
-	pushURL := url
-	forkOwner := ""
-	prHead := item.HeadBranch
+	pushRemote, pushURL, prHead := "origin", originURL, item.HeadBranch
 	if e.cfg.ForkPRs {
 		opts.logf("  preparing fork for %s", item.Repo)
 		login, err := e.gh.EnsureFork(ctx, item.Repo, func(format string, args ...any) {
 			opts.logf("  "+format, args...)
 		})
 		if err != nil {
-			return SyncResult{}, err
+			return "", "", err
 		}
 		forkOwner = login
 		pushURL = e.cfg.RepoURL(login, item.Repo)
@@ -427,9 +434,12 @@ func (e *Engine) executeItem(ctx context.Context, item SyncItem, opts SyncOption
 	opts.logf("  pushing %s to %s", item.HeadBranch, pushRemote)
 	if _, err := runGit(ctx, cloneDir, opts, "push", "--force", pushURL,
 		fmt.Sprintf("HEAD:refs/heads/%s", item.HeadBranch)); err != nil {
-		return SyncResult{}, err
+		return "", "", err
 	}
+	return forkOwner, prHead, nil
+}
 
+func (e *Engine) publishSyncPR(ctx context.Context, item SyncItem, forkOwner, prHead string, opts SyncOptions) (SyncResult, error) {
 	res := SyncResult{Item: item, OK: true}
 	existing, err := e.gh.FindOpenPRByHead(ctx, item.Repo, item.HeadBranch, forkOwner)
 	if err != nil {

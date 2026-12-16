@@ -112,34 +112,25 @@ func (e *Engine) Branches(ctx context.Context) ([]string, error) {
 	var (
 		mu      sync.Mutex
 		mainErr error
-		wg      sync.WaitGroup
-		sem     = make(chan struct{}, 6)
 	)
-	for _, repo := range repos {
-		wg.Add(1)
-		go func(repo string) {
-			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-			all, err := e.gh.Branches(ctx, repo)
-			if err != nil {
-				if repo == e.cfg.MainRepo {
-					mu.Lock()
-					mainErr = err
-					mu.Unlock()
-				}
-				return // a service repo we cannot inspect must not break the list
+	forEachBounded(repos, 6, func(_ int, repo string) {
+		all, err := e.gh.Branches(ctx, repo)
+		if err != nil {
+			if repo == e.cfg.MainRepo {
+				mu.Lock()
+				mainErr = err
+				mu.Unlock()
 			}
-			mu.Lock()
-			for _, b := range all {
-				if e.cfg.IsBranchSelected(b) {
-					selected[b] = true
-				}
+			return // a service repo we cannot inspect must not break the list
+		}
+		mu.Lock()
+		for _, b := range all {
+			if e.cfg.IsBranchSelected(b) {
+				selected[b] = true
 			}
-			mu.Unlock()
-		}(repo)
-	}
-	wg.Wait()
+		}
+		mu.Unlock()
+	})
 	if mainErr != nil {
 		return nil, mainErr
 	}
@@ -236,42 +227,61 @@ func (e *Engine) ScanRepos(ctx context.Context, refBranch string) ([]string, err
 // stand in for it. The branch does not need to exist in the main repo:
 // feature branches may only exist in some of the service repos, in which
 // case the submodule set of main tells which repos to look at.
+type inspectTarget struct {
+	path string
+	ref  string
+}
+
+// Report checks the alignment of openslides-go and openslides-meta versions
+// across all submodules of the main repo at the given branch. Every service
+// repo is inspected at the head of its own branch; missing service branches fall
+// back to the monorepo gitlink when the main repo carries the branch.
 func (e *Engine) Report(ctx context.Context, branch string) (*BranchReport, error) {
 	report := &BranchReport{Branch: branch}
 
-	// One lookup decides both whether the main repo carries the branch and
-	// its head; HasBranch on top would list the branches twice.
-	mainHead, err := e.gh.BranchHead(ctx, e.cfg.MainRepo, branch)
-	mainHasBranch := err == nil
-	if err != nil && !errors.Is(err, ghserv.ErrNotFound) {
+	mainHasBranch, subsRef, err := e.resolveMainBranchRef(ctx, report)
+	if err != nil {
 		return nil, err
 	}
-	if !mainHasBranch {
-		// Feature branches only need to exist in the repos they touch:
-		// a missing branch in the main repo (or a service repo below)
-		// is normal and only a warning.
-		report.Warnings = append(report.Warnings, fmt.Sprintf(
-			"branch %s does not exist in %s; comparing the feature branches of the service repos only",
-			branch, e.cfg.MainRepo))
-	}
-
-	subsRef := "main"
-	if mainHasBranch {
-		subsRef = branch
-		report.MainSHA = mainHead
-	}
-
 	subs, err := e.gh.Submodules(ctx, e.cfg.MainRepo, subsRef)
 	if err != nil {
 		return nil, err
 	}
 
-	// Determine the commit to inspect per submodule path: the head of the
-	// service repo's own branch. Inspecting the gitlink snapshots of the
-	// main repo alone would hide pins that moved in the service repos
-	// after the last submodule bump; the gitlink stands in only when the
-	// service repo does not carry the branch. The heads are fetched
-	// concurrently — a fresh check reads every one of them from the API.
+	toInspect := e.resolveSubmoduleTargets(ctx, report, subs, mainHasBranch)
+	e.collectSubmodulePins(ctx, report, toInspect)
+	if mainHasBranch {
+		report.GoGitlink = subs[e.cfg.GoSubmodulePath]
+	}
+
+	sort.Slice(report.GoPins, func(i, j int) bool { return report.GoPins[i].Service < report.GoPins[j].Service })
+	sort.Slice(report.MetaPins, func(i, j int) bool { return report.MetaPins[i].Service < report.MetaPins[j].Service })
+
+	e.fillPinDates(ctx, report)
+	e.evaluateAlignment(ctx, report)
+	return report, nil
+}
+
+// resolveMainBranchRef checks once whether the main repo carries branch and
+// records the resulting submodule tree ref and main SHA.
+func (e *Engine) resolveMainBranchRef(ctx context.Context, report *BranchReport) (bool, string, error) {
+	mainHead, err := e.gh.BranchHead(ctx, e.cfg.MainRepo, report.Branch)
+	if err == nil {
+		report.MainSHA = mainHead
+		return true, report.Branch, nil
+	}
+	if !errors.Is(err, ghserv.ErrNotFound) {
+		return false, "", err
+	}
+	report.Warnings = append(report.Warnings, fmt.Sprintf(
+		"branch %s does not exist in %s; comparing the feature branches of the service repos only",
+		report.Branch, e.cfg.MainRepo))
+	return false, "main", nil
+}
+
+// resolveSubmoduleTargets resolves each service repo's own branch head, falling
+// back to the monorepo gitlink when main carries the branch.
+func (e *Engine) resolveSubmoduleTargets(ctx context.Context, report *BranchReport, subs map[string]string, mainHasBranch bool) []inspectTarget {
 	paths := make([]string, 0, len(subs))
 	for path := range subs {
 		paths = append(paths, path)
@@ -283,106 +293,66 @@ func (e *Engine) Report(ctx context.Context, branch string) (*BranchReport, erro
 		err error
 	}
 	heads := make([]headResult, len(paths))
-	var wg sync.WaitGroup
-	sem := make(chan struct{}, 8)
-	for i, path := range paths {
-		wg.Add(1)
-		go func(i int, path string) {
-			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-			sha, err := e.gh.BranchHead(ctx, repoNameFromPath(path), branch)
-			heads[i] = headResult{sha: sha, err: err}
-		}(i, path)
-	}
-	wg.Wait()
+	forEachBounded(paths, 8, func(i int, path string) {
+		sha, err := e.gh.BranchHead(ctx, repoNameFromPath(path), report.Branch)
+		heads[i] = headResult{sha: sha, err: err}
+	})
 
-	type inspect struct {
-		path string
-		ref  string
-	}
-	var toInspect []inspect
+	var toInspect []inspectTarget
 	for i, path := range paths {
-		repo := repoNameFromPath(path)
-		if repo == e.cfg.GoRepo && heads[i].err == nil {
-			report.GoBranchHead = heads[i].sha
-		}
-		switch {
-		case heads[i].err == nil:
-			toInspect = append(toInspect, inspect{path: path, ref: heads[i].sha})
-		case errors.Is(heads[i].err, ghserv.ErrNotFound) && mainHasBranch:
-			toInspect = append(toInspect, inspect{path: path, ref: subs[path]})
-		case errors.Is(heads[i].err, ghserv.ErrNotFound):
-			// No gitlink fallback without the branch in the main repo:
-			// the repo simply takes part without pins, not an issue.
-			report.Warnings = append(report.Warnings, fmt.Sprintf("%s: branch %s does not exist", repo, branch))
-		default:
-			report.Issues = append(report.Issues, fmt.Sprintf("%s: %v", repo, heads[i].err))
-		}
+		toInspect = e.appendInspectTarget(report, toInspect, path, subs[path], heads[i].sha, heads[i].err, mainHasBranch)
 	}
 	if report.GoBranchHead == "" {
-		// The go repo carries the branch like any other service in
-		// practice; fetch its head separately only when it is not among
-		// the submodules. Its head is the primary go reference: the
-		// update PRs of the services track it.
-		if head, err := e.gh.BranchHead(ctx, e.cfg.GoRepo, branch); err == nil {
+		if head, err := e.gh.BranchHead(ctx, e.cfg.GoRepo, report.Branch); err == nil {
 			report.GoBranchHead = head
 		}
 	}
+	return toInspect
+}
 
-	// Collect submodule commits concurrently.
+func (e *Engine) appendInspectTarget(report *BranchReport, toInspect []inspectTarget, path, gitlink, headSHA string, headErr error, mainHasBranch bool) []inspectTarget {
+	repo := repoNameFromPath(path)
+	switch {
+	case headErr == nil:
+		if repo == e.cfg.GoRepo {
+			report.GoBranchHead = headSHA
+		}
+		return append(toInspect, inspectTarget{path: path, ref: headSHA})
+	case errors.Is(headErr, ghserv.ErrNotFound) && mainHasBranch:
+		return append(toInspect, inspectTarget{path: path, ref: gitlink})
+	case errors.Is(headErr, ghserv.ErrNotFound):
+		report.Warnings = append(report.Warnings, fmt.Sprintf("%s: branch %s does not exist", repo, report.Branch))
+	default:
+		report.Issues = append(report.Issues, fmt.Sprintf("%s: %v", repo, headErr))
+	}
+	return toInspect
+}
+
+func (e *Engine) collectSubmodulePins(ctx context.Context, report *BranchReport, targets []inspectTarget) {
 	type result struct {
 		path string
 		pins []Pin
 		err  error
 	}
-	results := make(chan result)
+	results := make([]result, len(targets))
+	forEachBounded(targets, 8, func(i int, target inspectTarget) {
+		pins, err := e.pinsForSubmodule(ctx, target.path, target.ref)
+		results[i] = result{path: target.path, pins: pins, err: err}
+	})
 
-	for _, in := range toInspect {
-		wg.Add(1)
-		go func(in inspect) {
-			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-			pins, err := e.pinsForSubmodule(ctx, in.path, in.ref)
-			results <- result{path: in.path, pins: pins, err: err}
-		}(in)
-	}
-	go func() {
-		wg.Wait()
-		close(results)
-	}()
-
-	for r := range results {
+	for _, r := range results {
 		if r.err != nil {
 			report.Issues = append(report.Issues, fmt.Sprintf("%s: %v", r.path, r.err))
 			continue
 		}
 		if r.path == e.cfg.GoSubmodulePath {
 			// The go submodule itself defines the go version of this branch.
-			for _, p := range r.pins {
-				if p.Kind == PinMeta {
-					report.MetaPins = append(report.MetaPins, p)
-				}
-			}
+			report.MetaPins = append(report.MetaPins, filterPins(r.pins, PinMeta)...)
 			continue
 		}
 		report.GoPins = append(report.GoPins, filterPins(r.pins, PinGo)...)
 		report.MetaPins = append(report.MetaPins, filterPins(r.pins, PinMeta)...)
 	}
-
-	if mainHasBranch {
-		if sha, ok := subs[e.cfg.GoSubmodulePath]; ok {
-			report.GoGitlink = sha
-		}
-	}
-
-	sort.Slice(report.GoPins, func(i, j int) bool { return report.GoPins[i].Service < report.GoPins[j].Service })
-	sort.Slice(report.MetaPins, func(i, j int) bool { return report.MetaPins[i].Service < report.MetaPins[j].Service })
-
-	e.fillPinDates(ctx, report)
-	e.evaluateAlignment(ctx, report)
-	return report, nil
 }
 
 // fillPinDates fetches the committer date of every pinned commit (display
@@ -412,24 +382,15 @@ func (e *Engine) fillPinDates(ctx context.Context, report *BranchReport) {
 
 	dates := make(map[string]time.Time, len(jobs))
 	var mu sync.Mutex
-	var wg sync.WaitGroup
-	sem := make(chan struct{}, 4)
-	for _, j := range jobs {
-		wg.Add(1)
-		go func(j job) {
-			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-			at, err := e.gh.CommitDate(ctx, j.repo, j.sha)
-			if err != nil {
-				return
-			}
-			mu.Lock()
-			dates[j.repo+"@"+j.sha] = at
-			mu.Unlock()
-		}(j)
-	}
-	wg.Wait()
+	forEachBounded(jobs, 4, func(_ int, j job) {
+		at, err := e.gh.CommitDate(ctx, j.repo, j.sha)
+		if err != nil {
+			return
+		}
+		mu.Lock()
+		dates[j.repo+"@"+j.sha] = at
+		mu.Unlock()
+	})
 
 	for _, g := range groups {
 		for i := range g.pins {
@@ -493,20 +454,12 @@ func filterPins(pins []Pin, kind PinKind) []Pin {
 
 // evaluateAlignment computes the alignment state and targets of a report.
 func (e *Engine) evaluateAlignment(ctx context.Context, report *BranchReport) {
-	// Go alignment: every go pin must match the alignment reference. The
-	// head of openslides-go@branch is the reference the update PRs track;
-	// the gitlink of lib/openslides-go on this branch stands in when the
-	// go repo does not carry the branch, and the majority pin is the last
-	// resort. A consistent set of lagging pins is therefore still behind.
-	ref, refLabel := "", ""
-	switch {
-	case report.GoBranchHead != "":
-		ref, refLabel = report.GoBranchHead, fmt.Sprintf("head of %s@%s", e.cfg.GoRepo, report.Branch)
-	case report.GoGitlink != "":
-		ref, refLabel = report.GoGitlink, fmt.Sprintf("gitlink of %s on %s@%s", e.cfg.GoRepo, e.cfg.MainRepo, report.Branch)
-	case len(report.GoPins) > 0:
-		ref, refLabel = majoritySHA(report.GoPins), "majority pin"
-	}
+	e.evaluateGoAlignment(report)
+	e.evaluateMetaAlignment(ctx, report)
+}
+
+func (e *Engine) evaluateGoAlignment(report *BranchReport) {
+	ref, refLabel := e.goAlignmentRef(report)
 	report.GoAligned = true
 	if ref != "" {
 		for _, group := range groupPins(report.GoPins) {
@@ -529,17 +482,23 @@ func (e *Engine) evaluateAlignment(ctx context.Context, report *BranchReport) {
 			e.cfg.GoRepo, e.cfg.MainRepo, report.Branch, ShortSHA(report.GoGitlink),
 			e.cfg.GoRepo, report.Branch, ShortSHA(report.GoBranchHead)))
 	}
+}
 
-	// Meta alignment among the consumer repos. The meta pin of
-	// openslides-go itself is treated separately: it is maintained
-	// independently of the services, so diverging from the target is only
-	// a warning.
-	consumers := make([]Pin, 0, len(report.MetaPins))
-	for _, p := range report.MetaPins {
-		if p.Service != e.cfg.GoRepo {
-			consumers = append(consumers, p)
-		}
+func (e *Engine) goAlignmentRef(report *BranchReport) (string, string) {
+	switch {
+	case report.GoBranchHead != "":
+		return report.GoBranchHead, fmt.Sprintf("head of %s@%s", e.cfg.GoRepo, report.Branch)
+	case report.GoGitlink != "":
+		return report.GoGitlink, fmt.Sprintf("gitlink of %s on %s@%s", e.cfg.GoRepo, e.cfg.MainRepo, report.Branch)
+	case len(report.GoPins) > 0:
+		return majoritySHA(report.GoPins), "majority pin"
+	default:
+		return "", ""
 	}
+}
+
+func (e *Engine) evaluateMetaAlignment(ctx context.Context, report *BranchReport) {
+	consumers := e.consumerMetaPins(report.MetaPins)
 	report.MetaAligned = allPinsEqual(consumers)
 	if len(consumers) > 0 && !report.MetaAligned {
 		for _, group := range groupPins(consumers) {
@@ -558,26 +517,37 @@ func (e *Engine) evaluateAlignment(ctx context.Context, report *BranchReport) {
 	}
 }
 
-// metaTarget returns the openslides-meta commit the services should align
-// to. The pin of openslides-go itself does not count towards the majority:
-// the go library tracks meta independently of the services. When several
-// pins are equally common, the newest commit wins (commit timestamps are
-// fetched from the meta repo and cached); failures fall back to the
-// lexicographically smallest SHA.
-func (e *Engine) metaTarget(ctx context.Context, pins []Pin) string {
-	if len(pins) == 0 {
-		return ""
-	}
-	consumers := make([]Pin, 0, len(pins))
+func (e *Engine) consumerMetaPins(pins []Pin) []Pin {
+	var consumers []Pin
 	for _, p := range pins {
 		if p.Service != e.cfg.GoRepo {
 			consumers = append(consumers, p)
 		}
 	}
+	return consumers
+}
+
+// metaTarget returns the openslides-meta commit the services should align
+// to. The pin of openslides-go itself does not count towards the majority:
+// the go library tracks meta independently of the services. When several
+// pins are equally common, the newest commit wins.
+func (e *Engine) metaTarget(ctx context.Context, pins []Pin) string {
+	if len(pins) == 0 {
+		return ""
+	}
+	consumers := e.consumerMetaPins(pins)
 	if len(consumers) == 0 {
 		return majoritySHA(pins)
 	}
-	groups := groupPins(consumers)
+	candidates := topPinGroups(consumers)
+	if len(candidates) == 1 {
+		return candidates[0].sha
+	}
+	return e.newestPinSHA(ctx, candidates)
+}
+
+func topPinGroups(pins []Pin) []pinGroup {
+	groups := groupPins(pins)
 	sort.Slice(groups, func(i, j int) bool {
 		if len(groups[i].services) != len(groups[j].services) {
 			return len(groups[i].services) > len(groups[j].services)
@@ -591,35 +561,24 @@ func (e *Engine) metaTarget(ctx context.Context, pins []Pin) string {
 		}
 		tied++
 	}
-	candidates := groups[:tied]
-	if len(candidates) == 1 {
-		return candidates[0].sha
-	}
+	return groups[:tied]
+}
 
-	// Tie: prefer the newest commit among the candidates.
+func (e *Engine) newestPinSHA(ctx context.Context, candidates []pinGroup) string {
 	type candidate struct {
 		sha string
 		at  time.Time
 	}
 	dated := make([]candidate, len(candidates))
-	var wg sync.WaitGroup
-	sem := make(chan struct{}, 4)
-	for i, g := range candidates {
-		wg.Add(1)
-		go func(i int, sha string) {
-			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-			ts, err := e.gh.CommitTimestamp(ctx, e.cfg.MetaRepo, sha)
-			if err != nil {
-				return
-			}
-			if t, err := time.Parse("20060102150405", ts); err == nil {
-				dated[i] = candidate{sha: sha, at: t}
-			}
-		}(i, g.sha)
-	}
-	wg.Wait()
+	forEachBounded(candidates, 4, func(i int, g pinGroup) {
+		ts, err := e.gh.CommitTimestamp(ctx, e.cfg.MetaRepo, g.sha)
+		if err != nil {
+			return
+		}
+		if t, err := time.Parse("20060102150405", ts); err == nil {
+			dated[i] = candidate{sha: g.sha, at: t}
+		}
+	})
 
 	best := candidates[0].sha
 	var bestAt time.Time

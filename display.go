@@ -62,13 +62,13 @@ func printSyncPlan(plan *housekeeping.SyncPlan) {
 	fmt.Printf("  %d item(s) actionable, %d skipped\n", len(actionable), len(plan.Items)-len(actionable))
 }
 
-func truncate(s string, max int) string {
-	if max <= 1 {
+func truncate(s string, width int) string {
+	if width <= 1 {
 		return s
 	}
 	runes := []rune(s)
-	if len(runes) <= max {
+	if len(runes) <= width {
 		return s
 	}
-	return string(runes[:max-1]) + "…"
+	return string(runes[:width-1]) + "…"
 }

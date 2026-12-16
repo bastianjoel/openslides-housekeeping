@@ -46,7 +46,7 @@ func TestFeatureUpdateVerboseToggleNoRace(t *testing.T) {
 
 	tab := newFeatureTab(deps)
 	logOpen := false
-	for i := 0; i < runs; i++ {
+	for range runs {
 		logOpen = !logOpen
 		verbose := logOpen
 		go func() {
@@ -69,7 +69,7 @@ func TestFeatureUpdateVerboseToggleNoRace(t *testing.T) {
 	}
 
 	deadline := time.After(30 * time.Second)
-	for i := 0; i < runs; i++ {
+	for range runs {
 		select {
 		case <-done:
 		case <-deadline:

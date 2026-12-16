@@ -199,16 +199,11 @@ func (s *Service) DeleteBranch(ctx context.Context, owner, repo, branch string) 
 	if branch == "" {
 		return fmt.Errorf("delete branch %s/%s: empty branch name", owner, repo)
 	}
-	resp, err := s.client.Git.DeleteRef(ctx, owner, repo, "refs/heads/"+branch)
-	if err == nil {
+	_, err := s.client.Git.DeleteRef(ctx, owner, repo, "refs/heads/"+branch)
+	if err == nil || isHTTPStatus(err, http.StatusNotFound) {
 		return nil
 	}
-	var errResp *github.ErrorResponse
-	if errors.As(err, &errResp) && errResp.Response != nil &&
-		errResp.Response.StatusCode == http.StatusNotFound {
-		return nil
-	}
-	return handleResponse(resp, err, fmt.Sprintf("delete branch %s/%s@%s", owner, repo, branch))
+	return handleResponse(err, fmt.Sprintf("delete branch %s/%s@%s", owner, repo, branch))
 }
 
 // BranchHead returns the commit SHA a branch points to.
@@ -262,24 +257,21 @@ func (s *Service) branchRefs(ctx context.Context, repo string) ([]branchRef, err
 
 // fetchBranchRefs reads the paginated branch list from the API.
 func (s *Service) fetchBranchRefs(ctx context.Context, repo string) ([]branchRef, error) {
-	var refs []branchRef
-	opts := &github.BranchListOptions{PerPage: 100}
-	for {
-		branches, resp, err := s.client.Repositories.ListBranches(ctx, s.cfg.Org, repo, opts)
-		if err != nil {
-			return nil, handleResponse(resp, err, fmt.Sprintf("list branches of %s/%s", s.cfg.Org, repo))
-		}
-		for _, b := range branches {
-			if b.GetName() != "" {
-				refs = append(refs, branchRef{Name: b.GetName(), SHA: b.GetCommit().GetSHA()})
+	return paginate(fmt.Sprintf("list branches of %s/%s", s.cfg.Org, repo),
+		func(page int) ([]branchRef, *github.Response, error) {
+			opts := &github.BranchListOptions{Page: page, PerPage: 100}
+			branches, resp, err := s.client.Repositories.ListBranches(ctx, s.cfg.Org, repo, opts)
+			if err != nil {
+				return nil, resp, err
 			}
-		}
-		if resp.NextPage == 0 {
-			break
-		}
-		opts.Page = resp.NextPage
-	}
-	return refs, nil
+			refs := make([]branchRef, 0, len(branches))
+			for _, b := range branches {
+				if b.GetName() != "" {
+					refs = append(refs, branchRef{Name: b.GetName(), SHA: b.GetCommit().GetSHA()})
+				}
+			}
+			return refs, resp, nil
+		})
 }
 
 // cachedBranchRefs returns the branch refs of a repo from the in-process or
@@ -324,52 +316,49 @@ func (s *Service) EnsureFork(ctx context.Context, repo string, note func(format 
 		return "", fmt.Errorf("fork based PRs require an authenticated user: %w", err)
 	}
 
-	_, resp, err := s.client.Repositories.Get(ctx, login, repo)
-	if err == nil {
-		_ = resp
+	if _, _, err := s.client.Repositories.Get(ctx, login, repo); err == nil {
 		return login, nil
-	}
-	var errResp *github.ErrorResponse
-	if !errors.As(err, &errResp) || errResp.Response == nil || errResp.Response.StatusCode != http.StatusNotFound {
-		return "", handleResponse(resp, err, fmt.Sprintf("check fork %s/%s", login, repo))
+	} else if !isHTTPStatus(err, http.StatusNotFound) {
+		return "", handleResponse(err, fmt.Sprintf("check fork %s/%s", login, repo))
 	}
 
 	if note != nil {
 		note("no fork %s/%s yet, creating it", login, repo)
 	}
-	_, resp, err = s.client.Repositories.CreateFork(ctx, s.cfg.Org, repo, github.CreateForkRequest{})
+	_, _, err = s.client.Repositories.CreateFork(ctx, s.cfg.Org, repo, github.CreateForkRequest{})
 	// 202 Accepted (github.AcceptedError) means GitHub scheduled the fork
 	// asynchronously — exactly what we expect; anything else is fatal.
 	if err != nil {
-		var accepted *github.AcceptedError
-		if !errors.As(err, &accepted) {
-			return "", handleResponse(resp, err, fmt.Sprintf("create fork %s/%s", login, repo))
+		if _, accepted := errors.AsType[*github.AcceptedError](err); !accepted {
+			return "", handleResponse(err, fmt.Sprintf("create fork %s/%s", login, repo))
 		}
 	}
 
-	// GitHub forks asynchronously; wait until the fork shows up.
+	if err := s.waitForForkReady(ctx, login, repo); err != nil {
+		return "", err
+	}
+	if note != nil {
+		note("fork %s/%s is ready", login, repo)
+	}
+	return login, nil
+}
+
+func (s *Service) waitForForkReady(ctx context.Context, login, repo string) error {
 	deadline := time.Now().Add(2 * time.Minute)
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
 	for {
-		_, resp, err := s.client.Repositories.Get(ctx, login, repo)
-		if err == nil {
-			_ = resp
-			if note != nil {
-				note("fork %s/%s is ready", login, repo)
-			}
-			return login, nil
-		}
-		var forkErr *github.ErrorResponse
-		if !errors.As(err, &forkErr) || forkErr.Response == nil || forkErr.Response.StatusCode != http.StatusNotFound {
-			return "", handleResponse(resp, err, fmt.Sprintf("check fork %s/%s", login, repo))
+		if _, _, err := s.client.Repositories.Get(ctx, login, repo); err == nil {
+			return nil
+		} else if !isHTTPStatus(err, http.StatusNotFound) {
+			return handleResponse(err, fmt.Sprintf("check fork %s/%s", login, repo))
 		}
 		if time.Now().After(deadline) {
-			return "", fmt.Errorf("fork %s/%s was not ready within 2 minutes", login, repo)
+			return fmt.Errorf("fork %s/%s was not ready within 2 minutes", login, repo)
 		}
 		select {
 		case <-ctx.Done():
-			return "", ctx.Err()
+			return ctx.Err()
 		case <-ticker.C:
 		}
 	}
@@ -425,9 +414,9 @@ func (s *Service) Tree(ctx context.Context, repo, ref string) ([]TreeEntry, erro
 
 // fetchTree reads the tree from the API and refreshes the disk cache.
 func (s *Service) fetchTree(ctx context.Context, repo, ref, key string) ([]TreeEntry, error) {
-	tree, resp, err := s.client.Git.GetTree(ctx, s.cfg.Org, repo, ref, true)
+	tree, _, err := s.client.Git.GetTree(ctx, s.cfg.Org, repo, ref, true)
 	if err != nil {
-		return nil, handleResponse(resp, err, fmt.Sprintf("get tree %s@%s", repo, short(ref)))
+		return nil, handleResponse(err, fmt.Sprintf("get tree %s@%s", repo, short(ref)))
 	}
 	entries := make([]TreeEntry, 0, len(tree.Entries))
 	for _, e := range tree.Entries {
@@ -493,9 +482,9 @@ func (s *Service) FileAt(ctx context.Context, repo, ref, path string) ([]byte, e
 
 // fetchFile downloads the file from the API and refreshes the disk cache.
 func (s *Service) fetchFile(ctx context.Context, repo, ref, path, key string) ([]byte, error) {
-	rc, resp, err := s.client.Repositories.DownloadContents(ctx, s.cfg.Org, repo, path, &github.RepositoryContentGetOptions{Ref: ref})
+	rc, _, err := s.client.Repositories.DownloadContents(ctx, s.cfg.Org, repo, path, &github.RepositoryContentGetOptions{Ref: ref})
 	if err != nil {
-		return nil, handleResponse(resp, err, fmt.Sprintf("download %s from %s@%s", path, repo, short(ref)))
+		return nil, handleResponse(err, fmt.Sprintf("download %s from %s@%s", path, repo, short(ref)))
 	}
 	defer func() { _ = rc.Close() }()
 	data, err := io.ReadAll(rc)
@@ -535,9 +524,9 @@ func (s *Service) RepoMethods(ctx context.Context, repo string) (mergeMethods, e
 		}
 	}
 
-	r, resp, err := s.client.Repositories.Get(ctx, s.cfg.Org, repo)
+	r, _, err := s.client.Repositories.Get(ctx, s.cfg.Org, repo)
 	if err != nil {
-		return mergeMethods{}, handleResponse(resp, err, fmt.Sprintf("get repo %s/%s", s.cfg.Org, repo))
+		return mergeMethods{}, handleResponse(err, fmt.Sprintf("get repo %s/%s", s.cfg.Org, repo))
 	}
 	m := mergeMethods{
 		squash: r.GetAllowSquashMerge(),
@@ -565,26 +554,13 @@ func (s *Service) ResolveMergeMethod(ctx context.Context, repo, preferred string
 	if err != nil {
 		return "", err
 	}
-	order := []string{preferred}
-	for _, method := range []string{"squash", "rebase", "merge"} {
-		if method != preferred {
-			order = append(order, method)
-		}
+	allowed := map[string]bool{"squash": m.squash, "rebase": m.rebase, "merge": m.merge}
+	if allowed[preferred] {
+		return preferred, nil
 	}
-	for _, method := range order {
-		switch method {
-		case "squash":
-			if m.squash {
-				return "squash", nil
-			}
-		case "rebase":
-			if m.rebase {
-				return "rebase", nil
-			}
-		case "merge":
-			if m.merge {
-				return "merge", nil
-			}
+	for _, method := range []string{"squash", "rebase", "merge"} {
+		if allowed[method] {
+			return method, nil
 		}
 	}
 	return "", fmt.Errorf("no allowed merge method for %s/%s", s.cfg.Org, repo)
@@ -602,9 +578,9 @@ func (s *Service) CommitDate(ctx context.Context, repo, sha string) (time.Time, 
 
 	// The commits endpoint (unlike git/commits) also resolves the short
 	// revisions that appear in go pseudo versions.
-	commit, resp, err := s.client.Repositories.GetCommit(ctx, s.cfg.Org, repo, sha, nil)
+	commit, _, err := s.client.Repositories.GetCommit(ctx, s.cfg.Org, repo, sha, nil)
 	if err != nil {
-		return time.Time{}, handleResponse(resp, err, fmt.Sprintf("get commit %s@%s", repo, short(sha)))
+		return time.Time{}, handleResponse(err, fmt.Sprintf("get commit %s@%s", repo, short(sha)))
 	}
 	ts := commit.GetCommit().GetCommitter().GetDate().UTC()
 	s.cache.Put(key, []byte(ts.Format("20060102150405")))

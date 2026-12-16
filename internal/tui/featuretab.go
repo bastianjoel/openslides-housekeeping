@@ -1,7 +1,9 @@
 package tui
 
 import (
+	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -305,17 +307,17 @@ func (t *featureTab) moveCursor(delta int) {
 	if len(rows) == 0 {
 		return
 	}
-	idx := -1
-	for i, r := range rows {
-		if !r.header && r.fb.Key() == t.cursor {
-			idx = i
-			break
-		}
-	}
+	idx := slices.IndexFunc(rows, func(r featRow) bool {
+		return !r.header && r.fb.Key() == t.cursor
+	})
 	if idx < 0 {
 		t.ensureValidCursor()
 		return
 	}
+	t.cursor = rows[stepNonHeader(rows, idx, delta)].fb.Key()
+}
+
+func stepNonHeader(rows []featRow, idx, delta int) int {
 	step := 1
 	if delta < 0 {
 		step = -1
@@ -332,7 +334,7 @@ func (t *featureTab) moveCursor(delta int) {
 			moved++
 		}
 	}
-	t.cursor = rows[lastValid].fb.Key()
+	return lastValid
 }
 
 func (t *featureTab) jumpCursor(top bool) {
@@ -346,9 +348,9 @@ func (t *featureTab) jumpCursor(top bool) {
 		}
 		return
 	}
-	for i := len(rows) - 1; i >= 0; i-- {
-		if !rows[i].header {
-			t.cursor = rows[i].fb.Key()
+	for _, r := range slices.Backward(rows) {
+		if !r.header {
+			t.cursor = r.fb.Key()
 			return
 		}
 	}
@@ -382,166 +384,192 @@ func (t *featureTab) Update(msg tea.Msg, verbose bool) (Tab, tea.Cmd) {
 		}, nil)
 		_, innerCmd := t.Update(msg.inner, verbose)
 		return t, tea.Batch(innerCmd, nextCmd)
-
 	case featBranchesMsg:
-		t.loading = false
-		if msg.err != nil {
-			t.err = msg.err.Error()
-			return t, setStatusCmd("feature branch load failed: "+msg.err.Error(), true)
-		}
-		t.err = ""
-		t.branches = msg.branches
-		t.updated = time.Now()
-		t.ensureValidCursor()
-		return t, nil
-
+		return t, t.handleBranchesMsg(msg)
 	case featLogMsg:
 		t.logs = append(t.logs, string(msg))
 		t.resultsVP.GotoBottom()
 		return t, nil
-
 	case featDoneMsg:
-		t.running = false
-		t.results = msg.results
-		t.marked = map[string]bool{}
-		ok := 0
-		for _, r := range msg.results {
-			if r.OK {
-				ok++
-			}
-		}
-		var reloadCmd tea.Cmd
-		if t.deps.Eng != nil {
-			t.loading = true
-			reloadCmd = t.loadFeatureBranchesCmd()
-		}
-		return t, tea.Batch(
-			setStatusCmd(fmt.Sprintf("feature update done: %d/%d pushed", ok, len(msg.results)), ok != len(msg.results)),
-			reloadCmd,
-		)
-
+		return t, t.handleDoneMsg(msg)
 	case featPushConfirmMsg:
-		repo, branch, sha, reply := msg.repo, msg.branch, msg.sha, msg.reply
-		return t, requestConfirmCmd(confirmRequest{
-			Title: fmt.Sprintf("Push merge commit %s to %s/%s/%s?",
-				housekeeping.ShortSHA(sha), t.deps.Cfg.Org, repo, branch),
-			Body:         "CI checks passed on the fork PR. Confirming pushes fast-forward to the org branch.",
-			ConfirmLabel: "Push",
-			Destructive:  true,
-			OnConfirm: func() tea.Msg {
-				reply <- true
-				return nil
-			},
-			OnCancel: func() tea.Msg {
-				reply <- false
-				return nil
-			},
-		})
-
+		return t, t.confirmFeaturePushCmd(msg)
 	case featActionCancelledMsg:
 		t.running = false
 		return t, nil
-
 	case tea.PasteMsg:
-		if t.filter.Active() {
-			var cmd tea.Cmd
-			t.filter, cmd = t.filter.Update(msg)
-			t.ensureValidCursor()
-			return t, cmd
-		}
-		return t, nil
-
+		return t, t.handlePaste(msg)
 	case tea.MouseWheelMsg:
-		if msg.Mouse().Button == tea.MouseWheelUp {
-			t.moveCursor(-1)
-		} else if msg.Mouse().Button == tea.MouseWheelDown {
-			t.moveCursor(1)
-		}
+		t.handleWheel(msg)
 		return t, nil
-
 	case tea.KeyPressMsg:
-		if t.filter.Active() {
-			var cmd tea.Cmd
-			t.filter, cmd = t.filter.Update(msg)
-			t.ensureValidCursor()
-			return t, cmd
+		return t.handleKey(msg, verbose)
+	}
+	return t, nil
+}
+
+func (t *featureTab) handleBranchesMsg(msg featBranchesMsg) tea.Cmd {
+	t.loading = false
+	if msg.err != nil {
+		t.err = msg.err.Error()
+		return setStatusCmd("feature branch load failed: "+msg.err.Error(), true)
+	}
+	t.err = ""
+	t.branches = msg.branches
+	t.updated = time.Now()
+	t.ensureValidCursor()
+	return nil
+}
+
+func (t *featureTab) handleDoneMsg(msg featDoneMsg) tea.Cmd {
+	t.running = false
+	t.results = msg.results
+	t.marked = map[string]bool{}
+	ok := 0
+	for _, r := range msg.results {
+		if r.OK {
+			ok++
 		}
-		switch {
-		case key.Matches(msg, navKeys.Back):
+	}
+	var reloadCmd tea.Cmd
+	if t.deps.Eng != nil {
+		t.loading = true
+		reloadCmd = t.loadFeatureBranchesCmd()
+	}
+	return tea.Batch(
+		setStatusCmd(fmt.Sprintf("feature update done: %d/%d pushed", ok, len(msg.results)), ok != len(msg.results)),
+		reloadCmd,
+	)
+}
+
+func (t *featureTab) confirmFeaturePushCmd(msg featPushConfirmMsg) tea.Cmd {
+	reply := msg.reply
+	return requestConfirmCmd(confirmRequest{
+		Title: fmt.Sprintf("Push merge commit %s to %s/%s/%s?",
+			housekeeping.ShortSHA(msg.sha), t.deps.Cfg.Org, msg.repo, msg.branch),
+		Body:         "CI checks passed on the fork PR. Confirming pushes fast-forward to the org branch.",
+		ConfirmLabel: "Push",
+		Destructive:  true,
+		OnConfirm:    func() tea.Msg { reply <- true; return nil },
+		OnCancel:     func() tea.Msg { reply <- false; return nil },
+	})
+}
+
+func (t *featureTab) handlePaste(msg tea.PasteMsg) tea.Cmd {
+	if !t.filter.Active() {
+		return nil
+	}
+	var cmd tea.Cmd
+	t.filter, cmd = t.filter.Update(msg)
+	t.ensureValidCursor()
+	return cmd
+}
+
+func (t *featureTab) handleWheel(msg tea.MouseWheelMsg) {
+	switch msg.Mouse().Button {
+	case tea.MouseWheelUp:
+		t.moveCursor(-1)
+	case tea.MouseWheelDown:
+		t.moveCursor(1)
+	}
+}
+
+func (t *featureTab) handleKey(msg tea.KeyPressMsg, verbose bool) (Tab, tea.Cmd) {
+	if t.filter.Active() {
+		var cmd tea.Cmd
+		t.filter, cmd = t.filter.Update(msg)
+		t.ensureValidCursor()
+		return t, cmd
+	}
+	if cmd, handled := t.handleNavKey(msg); handled {
+		return t, cmd
+	}
+	return t, t.handleActionKey(msg, verbose)
+}
+
+func (t *featureTab) handleNavKey(msg tea.KeyPressMsg) (tea.Cmd, bool) {
+	return dispatchKey(msg, []keyAction{
+		{navKeys.Back, func() tea.Cmd {
 			if t.filter.HasQuery() {
 				t.filter.Clear()
 				t.ensureValidCursor()
 			}
-			return t, nil
-		case key.Matches(msg, navKeys.Filter):
-			return t, t.filter.Start()
-		case key.Matches(msg, navKeys.CycleFilter):
+			return nil
+		}},
+		{navKeys.Filter, t.filter.Start},
+		{navKeys.CycleFilter, func() tea.Cmd {
 			t.statusFlt = (t.statusFlt + 1) % 2
 			t.ensureValidCursor()
-			return t, setStatusCmd("feature filter: "+t.statusFlt.String(), false)
-		case key.Matches(msg, navKeys.Down):
-			t.moveCursor(1)
-			return t, nil
-		case key.Matches(msg, navKeys.Up):
-			t.moveCursor(-1)
-			return t, nil
-		case key.Matches(msg, navKeys.Top):
-			t.jumpCursor(true)
-			return t, nil
-		case key.Matches(msg, navKeys.Bottom):
-			t.jumpCursor(false)
-			return t, nil
-		case key.Matches(msg, navKeys.PageDown):
-			t.moveCursor(max(1, t.lastViewH/2))
-			return t, nil
-		case key.Matches(msg, navKeys.PageUp):
-			t.moveCursor(-max(1, t.lastViewH/2))
-			return t, nil
-		case key.Matches(msg, navKeys.Mark):
-			sel := t.selectedFB()
-			if sel.Name != "" {
-				k := sel.Key()
-				if t.marked[k] {
-					delete(t.marked, k)
-				} else {
-					t.marked[k] = true
-				}
-			}
-			return t, nil
-		case key.Matches(msg, navKeys.ClearMarks):
-			if len(t.marked) > 0 {
-				t.marked = map[string]bool{}
-				return t, setStatusCmd("selection cleared", false)
-			}
-			return t, nil
-		case key.Matches(msg, navKeys.Refresh):
-			if t.loading || t.running {
-				return t, nil
-			}
-			t.loading = true
-			return t, t.loadFeatureBranchesCmd()
-		case key.Matches(msg, featureKeys.Update):
-			targets := t.markedBranches()
-			if len(targets) == 0 {
-				if sel := t.selectedFB(); sel.Name != "" {
-					targets = []housekeeping.FeatureBranch{sel}
-				}
-			}
-			return t, t.requestUpdate(targets, verbose)
-		case key.Matches(msg, featureKeys.UpdateAll):
-			return t, t.requestUpdate(t.behindBranches(), verbose)
-		case key.Matches(msg, featureKeys.ToggleStale):
-			t.showStale = !t.showStale
-			t.ensureValidCursor()
-			if n := t.hiddenStale(); n > 0 {
-				return t, setStatusCmd(fmt.Sprintf("stale: %d hidden — s to show", n), false)
-			}
-			return t, setStatusCmd("showing stale branches", false)
-		case key.Matches(msg, navKeys.OpenBrowser):
-			return t, t.openLatestPR()
+			return setStatusCmd("feature filter: "+t.statusFlt.String(), false)
+		}},
+		{navKeys.Down, func() tea.Cmd { t.moveCursor(1); return nil }},
+		{navKeys.Up, func() tea.Cmd { t.moveCursor(-1); return nil }},
+		{navKeys.Top, func() tea.Cmd { t.jumpCursor(true); return nil }},
+		{navKeys.Bottom, func() tea.Cmd { t.jumpCursor(false); return nil }},
+		{navKeys.PageDown, func() tea.Cmd { t.moveCursor(max(1, t.lastViewH/2)); return nil }},
+		{navKeys.PageUp, func() tea.Cmd { t.moveCursor(-max(1, t.lastViewH/2)); return nil }},
+	})
+}
+
+func (t *featureTab) handleActionKey(msg tea.KeyPressMsg, verbose bool) tea.Cmd {
+	cmd, _ := dispatchKey(msg, []keyAction{
+		{navKeys.Mark, func() tea.Cmd { t.toggleCurrentMark(); return nil }},
+		{navKeys.ClearMarks, t.clearMarksCmd},
+		{navKeys.Refresh, t.refreshCmd},
+		{featureKeys.Update, func() tea.Cmd { return t.requestUpdate(t.updateTargets(), verbose) }},
+		{featureKeys.UpdateAll, func() tea.Cmd { return t.requestUpdate(t.behindBranches(), verbose) }},
+		{featureKeys.ToggleStale, t.toggleStaleBranches},
+		{navKeys.OpenBrowser, t.openLatestPR},
+	})
+	return cmd
+}
+
+func (t *featureTab) clearMarksCmd() tea.Cmd {
+	if len(t.marked) > 0 {
+		t.marked = map[string]bool{}
+		return setStatusCmd("selection cleared", false)
+	}
+	return nil
+}
+
+func (t *featureTab) refreshCmd() tea.Cmd {
+	if t.loading || t.running {
+		return nil
+	}
+	t.loading = true
+	return t.loadFeatureBranchesCmd()
+}
+
+func (t *featureTab) toggleCurrentMark() {
+	sel := t.selectedFB()
+	if sel.Name == "" {
+		return
+	}
+	k := sel.Key()
+	if t.marked[k] {
+		delete(t.marked, k)
+	} else {
+		t.marked[k] = true
+	}
+}
+
+func (t *featureTab) updateTargets() []housekeeping.FeatureBranch {
+	targets := t.markedBranches()
+	if len(targets) == 0 {
+		if sel := t.selectedFB(); sel.Name != "" {
+			return []housekeeping.FeatureBranch{sel}
 		}
 	}
-	return t, nil
+	return targets
+}
+
+func (t *featureTab) toggleStaleBranches() tea.Cmd {
+	t.showStale = !t.showStale
+	t.ensureValidCursor()
+	if n := t.hiddenStale(); n > 0 {
+		return setStatusCmd(fmt.Sprintf("stale: %d hidden — s to show", n), false)
+	}
+	return setStatusCmd("showing stale branches", false)
 }
 
 func (t *featureTab) requestUpdate(branches []housekeeping.FeatureBranch, verbose bool) tea.Cmd {
@@ -588,63 +616,13 @@ func (t *featureTab) startUpdate(branches []housekeeping.FeatureBranch, verbose 
 	eng := t.deps.Eng
 	ctx := t.deps.ctx()
 	send := t.deps.Send
-	logLabel := "feature update " + branches[0].Key()
-	if len(branches) > 1 {
-		logLabel = fmt.Sprintf("feature update (%d branches)", len(branches))
-	}
+	logLabel := featureUpdateLogLabel(branches)
 	if send != nil {
 		send(logActionMsg{label: logLabel})
 	}
 
 	ch := make(chan tea.Msg, 256)
-	go func() {
-		defer close(ch)
-		var results []housekeeping.FeatureUpdateResult
-		okCount := 0
-		for _, b := range branches {
-			res, err := eng.UpdateFeatureBranch(ctx, b.Repo, b.Name, housekeeping.FeatureUpdateOptions{
-				Verbose: verbose,
-				Progress: func(format string, args ...any) {
-					line := fmt.Sprintf(format, args...)
-					ch <- featLogMsg(line)
-					if send != nil {
-						send(logInfoMsg(line))
-					}
-				},
-				ConfirmPush: func(repo, branch, sha string) bool {
-					reply := make(chan bool, 1)
-					if send != nil {
-						send(featPushConfirmMsg{repo: repo, branch: branch, sha: sha, reply: reply})
-					} else {
-						return false
-					}
-					select {
-					case ans := <-reply:
-						return ans
-					case <-ctx.Done():
-						return false
-					}
-				},
-			})
-			if err != nil {
-				res.Message = err.Error()
-				if res.Stage == "" {
-					res.Stage = "error"
-				}
-				results = append(results, res)
-				continue
-			}
-			if res.OK {
-				okCount++
-			}
-			results = append(results, res)
-		}
-		note := fmt.Sprintf("%d/%d pushed", okCount, len(results))
-		if send != nil {
-			send(logActionMsg{label: logLabel, done: true, ok: okCount == len(results), note: note})
-		}
-		ch <- featDoneMsg{results: results}
-	}()
+	go runFeatureUpdates(ctx, eng, send, branches, verbose, logLabel, ch)
 
 	first, ok := <-ch
 	if !ok {
@@ -653,14 +631,76 @@ func (t *featureTab) startUpdate(branches []housekeeping.FeatureBranch, verbose 
 	return featStreamMsg{ch: ch, inner: first}
 }
 
+func featureUpdateLogLabel(branches []housekeeping.FeatureBranch) string {
+	if len(branches) > 1 {
+		return fmt.Sprintf("feature update (%d branches)", len(branches))
+	}
+	return "feature update " + branches[0].Key()
+}
+
+func runFeatureUpdates(ctx context.Context, eng *housekeeping.Engine, send func(tea.Msg), branches []housekeeping.FeatureBranch, verbose bool, logLabel string, ch chan<- tea.Msg) {
+	defer close(ch)
+	var results []housekeeping.FeatureUpdateResult
+	okCount := 0
+	for _, b := range branches {
+		res := runSingleFeatureUpdate(ctx, eng, send, b, verbose, ch)
+		if res.OK {
+			okCount++
+		}
+		results = append(results, res)
+	}
+	note := fmt.Sprintf("%d/%d pushed", okCount, len(results))
+	if send != nil {
+		send(logActionMsg{label: logLabel, done: true, ok: okCount == len(results), note: note})
+	}
+	ch <- featDoneMsg{results: results}
+}
+
+func runSingleFeatureUpdate(ctx context.Context, eng *housekeeping.Engine, send func(tea.Msg), b housekeeping.FeatureBranch, verbose bool, ch chan<- tea.Msg) housekeeping.FeatureUpdateResult {
+	res, err := eng.UpdateFeatureBranch(ctx, b.Repo, b.Name, housekeeping.FeatureUpdateOptions{
+		Verbose: verbose,
+		Progress: func(format string, args ...any) {
+			line := fmt.Sprintf(format, args...)
+			ch <- featLogMsg(line)
+			if send != nil {
+				send(logInfoMsg(line))
+			}
+		},
+		ConfirmPush: func(repo, branch, sha string) bool {
+			return askFeaturePushConfirm(ctx, send, repo, branch, sha)
+		},
+	})
+	if err != nil {
+		res.Message = err.Error()
+		if res.Stage == "" {
+			res.Stage = "error"
+		}
+	}
+	return res
+}
+
+func askFeaturePushConfirm(ctx context.Context, send func(tea.Msg), repo, branch, sha string) bool {
+	if send == nil {
+		return false
+	}
+	reply := make(chan bool, 1)
+	send(featPushConfirmMsg{repo: repo, branch: branch, sha: sha, reply: reply})
+	select {
+	case ans := <-reply:
+		return ans
+	case <-ctx.Done():
+		return false
+	}
+}
+
 func (t *featureTab) openLatestPR() tea.Cmd {
 	sel := t.selectedFB()
 	if sel.Name == "" {
 		return nil
 	}
-	for i := len(t.results) - 1; i >= 0; i-- {
-		if t.results[i].Repo == sel.Repo && t.results[i].Branch == sel.Name && t.results[i].PRURL != "" {
-			return openURLCmd(t.results[i].PRURL)
+	for _, r := range slices.Backward(t.results) {
+		if r.Repo == sel.Repo && r.Branch == sel.Name && r.PRURL != "" {
+			return openURLCmd(r.PRURL)
 		}
 	}
 	return setStatusCmd("no PR for "+sel.Key()+" yet", true)
@@ -670,14 +710,8 @@ func (t *featureTab) View(th Theme, width, height int) string {
 	t.lastWidth = width
 	t.lastViewH = height
 
-	if t.loading && len(t.branches) == 0 {
-		return paddedMessage(th, width, height, "loading feature branches…")
-	}
-	if t.err != "" && len(t.branches) == 0 {
-		return emptyState(th, width, height, th.Err.Render("✗"), "Failed to load feature branches: "+t.err, "press r to retry")
-	}
-	if len(t.branches) == 0 {
-		return emptyState(th, width, height, th.Dim.Render("∅"), "No "+t.deps.Cfg.FeaturePrefix+" branches found", "press r to refresh")
+	if placeholder, empty := t.emptyPlaceholder(th, width, height); empty {
+		return placeholder
 	}
 
 	var top []string
@@ -686,15 +720,12 @@ func (t *featureTab) View(th Theme, width, height int) string {
 		top = append(top, flt)
 	}
 
-	hasLower := len(t.results) > 0 || len(t.logs) > 0
 	lowerH := 0
-	if hasLower && height >= 12 {
+	if (len(t.results) > 0 || len(t.logs) > 0) && height >= 12 {
 		lowerH = clampInt(height/3, 4, 10)
 	}
 
-	listTotalH := max(1, height-len(top)-lowerH)
-	listBlock := t.renderBranchTable(th, width, listTotalH)
-
+	listBlock := t.renderBranchTable(th, width, max(1, height-len(top)-lowerH))
 	if lowerH == 0 {
 		return fitLines(strings.Join(top, "\n")+"\n"+listBlock, height)
 	}
@@ -702,6 +733,19 @@ func (t *featureTab) View(th Theme, width, height int) string {
 	hair := th.Hairline.Render(strings.Repeat("─", max(1, width)))
 	lowerBlock := t.renderLowerPane(th, width, max(1, lowerH-1))
 	return fitLines(strings.Join(top, "\n")+"\n"+listBlock+"\n"+hair+"\n"+lowerBlock, height)
+}
+
+func (t *featureTab) emptyPlaceholder(th Theme, width, height int) (string, bool) {
+	switch {
+	case t.loading && len(t.branches) == 0:
+		return paddedMessage(th, width, height, "loading feature branches…"), true
+	case t.err != "" && len(t.branches) == 0:
+		return emptyState(th, width, height, th.Err.Render("✗"), "Failed to load feature branches: "+t.err, "press r to retry"), true
+	case len(t.branches) == 0:
+		return emptyState(th, width, height, th.Dim.Render("∅"), "No "+t.deps.Cfg.FeaturePrefix+" branches found", "press r to refresh"), true
+	default:
+		return "", false
+	}
 }
 
 func (t *featureTab) renderSummaryStrip(th Theme, width int) string {
@@ -735,7 +779,48 @@ func (t *featureTab) renderSummaryStrip(th Theme, width int) string {
 
 func (t *featureTab) renderBranchTable(th Theme, width, height int) string {
 	repoW, branchW, showAge := featureColumns(width)
+	header := featureTableHeader(th, width, repoW, branchW, showAge)
 
+	rows := t.buildRows()
+	if len(rows) == 0 {
+		return fitLines(header+"\n"+emptyState(th, width, max(1, height-1), th.Dim.Render("∅"), "No matching feature branches", "press f, s, or esc to adjust filters"), height)
+	}
+
+	latest := make(map[string]housekeeping.FeatureUpdateResult, len(t.results))
+	for _, r := range t.results {
+		latest[r.Repo+"/"+r.Branch] = r
+	}
+
+	selKey := t.selectedFB().Key()
+	disp := make([]string, 0, len(rows))
+	cursorLine := 0
+	for _, r := range rows {
+		if r.header {
+			disp = append(disp, th.GroupHeader.Render(clampLine(" "+r.label, width)))
+			continue
+		}
+		isSel := r.fb.Key() == selKey
+		if isSel {
+			cursorLine = len(disp)
+		}
+		disp = append(disp, t.renderFeatureRow(th, r.fb, isSel, latest, repoW, branchW, width, showAge))
+	}
+
+	budget := max(1, height-1)
+	start, end, above, below := scrollWindow(len(disp), cursorLine, budget)
+	var out []string
+	out = append(out, header)
+	if above > 0 {
+		out = append(out, th.Dim.Render(fmt.Sprintf("  ▴ %d more above", above)))
+	}
+	out = append(out, disp[start:end]...)
+	if below > 0 {
+		out = append(out, th.Dim.Render(fmt.Sprintf("  ▾ %d more below", below)))
+	}
+	return fitLines(strings.Join(out, "\n"), height)
+}
+
+func featureTableHeader(th Theme, width, repoW, branchW int, showAge bool) string {
 	headerParts := []string{
 		th.HeaderCell.Render(cell("", 4)),
 		th.HeaderCell.Render(cell("REPO", repoW)),
@@ -746,87 +831,40 @@ func (t *featureTab) renderBranchTable(th Theme, width, height int) string {
 	if showAge {
 		headerParts = append(headerParts, th.HeaderCell.Render(cell("AGE", 7)))
 	}
-	header := clampLine(" "+row(headerParts...), width)
+	return clampLine(" "+row(headerParts...), width)
+}
 
-	rows := t.buildRows()
-	if len(rows) == 0 {
-		return fitLines(header+"\n"+emptyState(th, width, max(1, height-1), th.Dim.Render("∅"), "No matching feature branches", "press f, s, or esc to adjust filters"), height)
+func (t *featureTab) renderFeatureRow(th Theme, fb housekeeping.FeatureBranch, isSel bool, latest map[string]housekeeping.FeatureUpdateResult, repoW, branchW, width int, showAge bool) string {
+	marker, flag := "  ", "  "
+	if isSel {
+		marker = th.Cursor.Render("▸ ")
+	}
+	if t.marked[fb.Key()] {
+		flag = th.Accent.Render("● ")
+	}
+	status := th.OK.Render(cell("✓ up to date", 18))
+	if !fb.UpToDate() {
+		status = th.Warn.Render(cell(fmt.Sprintf("↓%d ↑%d behind", fb.Behind, fb.Ahead), 18))
 	}
 
-	latest := map[string]housekeeping.FeatureUpdateResult{}
-	for _, r := range t.results {
-		latest[r.Repo+"/"+r.Branch] = r
+	cells := []string{
+		marker + flag,
+		th.Dim.Render(cell(fb.Repo, repoW)),
+		cell(fb.Name, branchW),
+		th.Dim.Render(cell(housekeeping.ShortSHA(fb.Head), 8)),
+		status,
 	}
-
-	selKey := t.selectedFB().Key()
-	type renderedRow struct {
-		text     string
-		isCursor bool
+	if showAge {
+		cells = append(cells, th.Dim.Render(cell(relativeAge(fb.LastCommit), 7)))
 	}
-	var disp []renderedRow
-	cursorLine := 0
-	for _, r := range rows {
-		if r.header {
-			disp = append(disp, renderedRow{text: th.GroupHeader.Render(clampLine(" "+r.label, width))})
-			continue
-		}
-		fb := r.fb
-		isSel := fb.Key() == selKey
-		if isSel {
-			cursorLine = len(disp)
-		}
-		marker := "  "
-		if isSel {
-			marker = th.Cursor.Render("▸ ")
-		}
-		flag := "  "
-		if t.marked[fb.Key()] {
-			flag = th.Accent.Render("● ")
-		}
-
-		status := th.OK.Render(cell("✓ up to date", 18))
-		if !fb.UpToDate() {
-			status = th.Warn.Render(cell(fmt.Sprintf("↓%d ↑%d behind", fb.Behind, fb.Ahead), 18))
-		}
-
-		cells := []string{
-			marker + flag,
-			th.Dim.Render(cell(fb.Repo, repoW)),
-			cell(fb.Name, branchW),
-			th.Dim.Render(cell(housekeeping.ShortSHA(fb.Head), 8)),
-			status,
-		}
-		if showAge {
-			cells = append(cells, th.Dim.Render(cell(relativeAge(fb.LastCommit), 7)))
-		}
-		if resTag := resultBadge(th, latest, fb.Key()); resTag != "" {
-			cells = append(cells, resTag)
-		}
-
-		line := " " + row(cells...)
-		if isSel {
-			line = th.ActiveRow.Render(padRight(line, width))
-		} else {
-			line = clampLine(line, width)
-		}
-		disp = append(disp, renderedRow{text: line, isCursor: isSel})
+	if resTag := resultBadge(th, latest, fb.Key()); resTag != "" {
+		cells = append(cells, resTag)
 	}
-
-	budget := max(1, height-1)
-	start, end, above, below := scrollWindow(len(disp), cursorLine, budget)
-
-	var out []string
-	out = append(out, header)
-	if above > 0 {
-		out = append(out, th.Dim.Render(fmt.Sprintf("  ▴ %d more above", above)))
+	line := " " + row(cells...)
+	if isSel {
+		return th.ActiveRow.Render(padRight(line, width))
 	}
-	for i := start; i < end; i++ {
-		out = append(out, disp[i].text)
-	}
-	if below > 0 {
-		out = append(out, th.Dim.Render(fmt.Sprintf("  ▾ %d more below", below)))
-	}
-	return fitLines(strings.Join(out, "\n"), height)
+	return clampLine(line, width)
 }
 
 func resultBadge(th Theme, latest map[string]housekeeping.FeatureUpdateResult, key string) string {

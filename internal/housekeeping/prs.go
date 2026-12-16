@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -49,41 +50,28 @@ func CollectUpdatePRsStreamed(ctx context.Context, eng *Engine, extraRepos []str
 }
 
 func collectUpdatePRs(ctx context.Context, eng *Engine, extraRepos []string, emit func(PRBatch)) ([]PRWithChecks, error) {
-	repos, err := scanRepos(ctx, eng, extraRepos)
-	if err != nil {
-		return nil, err
-	}
-
+	repos := scanRepos(ctx, eng, extraRepos)
 	cfg := eng.GitHub().Cfg()
 	var (
 		mu   sync.Mutex
 		all  []PRWithChecks
 		errs []error
-		wg   sync.WaitGroup
-		sem  = make(chan struct{}, 4)
 	)
-	for _, repo := range repos {
-		wg.Add(1)
-		go func(repo string) {
-			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-			entries, err := scanRepoPRs(ctx, eng, cfg, repo)
-			if err != nil {
-				entries = nil
-			}
-			mu.Lock()
-			if err != nil {
-				errs = append(errs, fmt.Errorf("list %s: %w", repo, err))
-			}
-			if emit != nil {
-				emit(PRBatch{Repo: repo, Entries: entries, Err: err})
-			}
-			all = append(all, entries...)
-			mu.Unlock()
-		}(repo)
-	}
-	wg.Wait()
+	forEachBounded(repos, 4, func(_ int, repo string) {
+		entries, err := scanRepoPRs(ctx, eng, cfg, repo)
+		if err != nil {
+			entries = nil
+		}
+		mu.Lock()
+		if err != nil {
+			errs = append(errs, fmt.Errorf("list %s: %w", repo, err))
+		}
+		if emit != nil {
+			emit(PRBatch{Repo: repo, Entries: entries, Err: err})
+		}
+		all = append(all, entries...)
+		mu.Unlock()
+	})
 	sortPRsWithChecks(all)
 	if len(errs) > 0 {
 		return all, errors.Join(errs...)
@@ -97,15 +85,17 @@ func collectUpdatePRs(ctx context.Context, eng *Engine, extraRepos []string, emi
 
 // scanRepos resolves the repos to scan, falling back to just the main repo
 // when submodule discovery fails.
-func scanRepos(ctx context.Context, eng *Engine, extraRepos []string) ([]string, error) {
+func scanRepos(ctx context.Context, eng *Engine, extraRepos []string) []string {
 	repos, err := eng.ScanRepos(ctx, "main")
 	if err != nil {
 		repos = []string{eng.GitHub().Cfg().MainRepo}
 	}
 	for _, r := range extraRepos {
-		repos = appendUnique(repos, r)
+		if !slices.Contains(repos, r) {
+			repos = append(repos, r)
+		}
 	}
-	return repos, nil
+	return repos
 }
 
 // scanRepoPRs lists the update PRs of one repo and fetches their check
@@ -126,29 +116,15 @@ func scanRepoPRs(ctx context.Context, eng *Engine, cfg *config.Config, repo stri
 		entries = append(entries, PRWithChecks{Info: pr})
 	}
 
-	var wg sync.WaitGroup
-	var mu sync.Mutex
-	sem := make(chan struct{}, 6)
-	for i := range entries {
-		wg.Add(1)
-		go func(i int) {
-			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-			summary, err := eng.GitHub().CheckSummaryFor(ctx, entries[i].Info.Repo, entries[i].Info.HeadSHA, entries[i].Info.BaseRef)
-			mu.Lock()
-			entries[i].Checks = summary
-			entries[i].Err = err
-			mu.Unlock()
-			// The head commit date is display-only; failures stay silent.
-			if at, err := eng.GitHub().CommitDate(ctx, entries[i].Info.Repo, entries[i].Info.HeadSHA); err == nil {
-				mu.Lock()
-				entries[i].HeadAt = at
-				mu.Unlock()
-			}
-		}(i)
-	}
-	wg.Wait()
+	forEachBounded(entries, 6, func(i int, e PRWithChecks) {
+		summary, err := eng.GitHub().CheckSummaryFor(ctx, e.Info.Repo, e.Info.HeadSHA, e.Info.BaseRef)
+		entries[i].Checks = summary
+		entries[i].Err = err
+		// The head commit date is display-only; failures stay silent.
+		if at, err := eng.GitHub().CommitDate(ctx, e.Info.Repo, e.Info.HeadSHA); err == nil {
+			entries[i].HeadAt = at
+		}
+	})
 	return entries, nil
 }
 
@@ -171,7 +147,7 @@ const prSnapshotTTL = 720 * time.Hour
 type prSnapshotEntry struct {
 	Info   ghserv.PRInfo        `json:"info"`
 	Checks *ghserv.CheckSummary `json:"checks,omitempty"`
-	HeadAt time.Time            `json:"headAt,omitempty"`
+	HeadAt time.Time            `json:"headAt,omitzero"`
 }
 
 type prSnapshot struct {
@@ -230,75 +206,67 @@ type OpenUpdatePR struct {
 // they update, so callers can tell which branches already have a fix in
 // flight. Repo errors are collected but do not hide the other repos.
 func OpenUpdatePRsByBranch(ctx context.Context, eng *Engine, extraRepos []string) (map[string][]OpenUpdatePR, error) {
-	repos, err := scanRepos(ctx, eng, extraRepos)
-	if err != nil {
-		return nil, err
+	repos := scanRepos(ctx, eng, extraRepos)
+	index, errs := scanOpenUpdatePRs(ctx, eng, repos)
+	populateUpdatePRChecks(ctx, eng, index)
+	if len(errs) > 0 {
+		return index, errors.Join(errs...)
 	}
+	return index, nil
+}
 
+func scanOpenUpdatePRs(ctx context.Context, eng *Engine, repos []string) (map[string][]OpenUpdatePR, []error) {
 	cfg := eng.GitHub().Cfg()
 	index := map[string][]OpenUpdatePR{}
 	var (
 		mu   sync.Mutex
 		errs []error
-		wg   sync.WaitGroup
-		sem  = make(chan struct{}, 4)
 	)
-	for _, repo := range repos {
-		wg.Add(1)
-		go func(repo string) {
-			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-			prs, err := eng.GitHub().OpenPRs(ctx, repo)
-			if err != nil {
-				mu.Lock()
-				errs = append(errs, fmt.Errorf("list %s: %w", repo, err))
-				mu.Unlock()
-				return
-			}
+	forEachBounded(repos, 4, func(_ int, repo string) {
+		prs, err := eng.GitHub().OpenPRs(ctx, repo)
+		if err != nil {
 			mu.Lock()
-			for _, pr := range prs {
-				if pr.Draft || !cfg.IsUpdatePR(pr.Author, pr.HeadRef, pr.Title) {
-					continue
-				}
-				index[pr.BaseRef] = append(index[pr.BaseRef], OpenUpdatePR{
-					Repo:      repo,
-					Number:    pr.Number,
-					Kind:      updatePRKind(pr.HeadRef, pr.Title),
-					URL:       pr.URL,
-					HeadOwner: pr.HeadOwner,
-					HeadSHA:   pr.HeadSHA,
-				})
-			}
+			errs = append(errs, fmt.Errorf("list %s: %w", repo, err))
 			mu.Unlock()
-		}(repo)
-	}
-	wg.Wait()
+			return
+		}
+		mu.Lock()
+		for _, pr := range prs {
+			if pr.Draft || !cfg.IsUpdatePR(pr.Author, pr.HeadRef, pr.Title) {
+				continue
+			}
+			index[pr.BaseRef] = append(index[pr.BaseRef], OpenUpdatePR{
+				Repo:      repo,
+				Number:    pr.Number,
+				Kind:      updatePRKind(pr.HeadRef, pr.Title),
+				URL:       pr.URL,
+				HeadOwner: pr.HeadOwner,
+				HeadSHA:   pr.HeadSHA,
+			})
+		}
+		mu.Unlock()
+	})
+	return index, errs
+}
 
-	// Fetch the pipeline state of every PR in flight so callers can tell
-	// whether the fix is green. Per-PR failures stay silent: the entry
-	// simply keeps no check state.
-	checkSem := make(chan struct{}, 6)
+func populateUpdatePRChecks(ctx context.Context, eng *Engine, index map[string][]OpenUpdatePR) {
+	type checkTarget struct {
+		baseRef string
+		pr      *OpenUpdatePR
+	}
+	var targets []checkTarget
 	for baseRef, prs := range index {
 		for i := range prs {
-			wg.Add(1)
-			go func(pr *OpenUpdatePR, baseRef string) {
-				defer wg.Done()
-				checkSem <- struct{}{}
-				defer func() { <-checkSem }()
-				summary, err := eng.GitHub().CheckSummaryFor(ctx, pr.Repo, pr.HeadSHA, baseRef)
-				if err == nil {
-					pr.Checks = summary
-				}
-			}(&prs[i], baseRef)
+			targets = append(targets, checkTarget{baseRef: baseRef, pr: &prs[i]})
 		}
 	}
-	wg.Wait()
-
-	if len(errs) > 0 {
-		return index, errors.Join(errs...)
-	}
-	return index, nil
+	// Per-PR failures stay silent: the entry simply keeps no check state.
+	forEachBounded(targets, 6, func(_ int, target checkTarget) {
+		summary, err := eng.GitHub().CheckSummaryFor(ctx, target.pr.Repo, target.pr.HeadSHA, target.baseRef)
+		if err == nil {
+			target.pr.Checks = summary
+		}
+	})
 }
 
 func updatePRKind(headRef, title string) PinKind {
@@ -323,15 +291,6 @@ func updatePRKind(headRef, title string) PinKind {
 	}
 }
 
-func appendUnique(list []string, item string) []string {
-	for _, l := range list {
-		if l == item {
-			return list
-		}
-	}
-	return append(list, item)
-}
-
 // ParsePRRef parses a "repo#number" reference.
 func ParsePRRef(ref string) (string, int, error) {
 	parts := strings.Split(ref, "#")
@@ -349,34 +308,41 @@ func ParsePRRef(ref string) (string, int, error) {
 // true if merging is allowed.
 func MergeBlocker(pr PRWithChecks) (string, bool) {
 	info := pr.Info
-	if info.Draft {
+	switch {
+	case info.Draft:
 		return "PR is a draft", false
-	}
-	if pr.Err != nil {
+	case pr.Err != nil:
 		return fmt.Sprintf("check state unknown: %v", pr.Err), false
-	}
-	if pr.Checks == nil {
+	case pr.Checks == nil:
 		return "no check information", false
 	}
-	switch pr.Checks.State {
-	case ghserv.CheckFailure:
-		if pr.Checks.Required {
-			return fmt.Sprintf("%d required checks failed (%d of %d in total)",
-				pr.Checks.RequiredFailed, pr.Checks.Failed, pr.Checks.Total), false
-		}
-		return fmt.Sprintf("%d of %d checks failed", pr.Checks.Failed, pr.Checks.Total), false
-	case ghserv.CheckPending:
-		if pr.Checks.Required {
-			return fmt.Sprintf("%d required checks still running", pr.Checks.RequiredPending), false
-		}
-		return fmt.Sprintf("%d checks still running", pr.Checks.Pending), false
-	case ghserv.CheckNone:
-		return "no checks reported yet", false
+	if reason := checksBlocker(pr.Checks); reason != "" {
+		return reason, false
 	}
 	if !info.Mergeable && info.MergeableState != "" && info.MergeableState != "clean" {
 		return "PR is not cleanly mergeable (" + info.MergeableState + ")", false
 	}
 	return "", true
+}
+
+func checksBlocker(checks *ghserv.CheckSummary) string {
+	switch checks.State {
+	case ghserv.CheckFailure:
+		if checks.Required {
+			return fmt.Sprintf("%d required checks failed (%d of %d in total)",
+				checks.RequiredFailed, checks.Failed, checks.Total)
+		}
+		return fmt.Sprintf("%d of %d checks failed", checks.Failed, checks.Total)
+	case ghserv.CheckPending:
+		if checks.Required {
+			return fmt.Sprintf("%d required checks still running", checks.RequiredPending)
+		}
+		return fmt.Sprintf("%d checks still running", checks.Pending)
+	case ghserv.CheckNone:
+		return "no checks reported yet"
+	default:
+		return ""
+	}
 }
 
 // CleanupMergedBranch deletes the head branch of a merged update PR from

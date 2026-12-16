@@ -75,7 +75,7 @@ func TestActivityLogActionFinishPicksNewest(t *testing.T) {
 
 func TestActivityLogTrimsHistory(t *testing.T) {
 	log := newActivityLog()
-	for i := 0; i < maxLogLines+10; i++ {
+	for i := range maxLogLines + 10 {
 		log.addInfo(fmt.Sprintf("line %d", i))
 	}
 	if len(log.lines) != maxLogLines {
@@ -144,7 +144,7 @@ func TestActivityLogPaneHeight(t *testing.T) {
 	if got := log.paneHeight(40); got != 4 {
 		t.Errorf("empty pane height = %d, want 4", got)
 	}
-	for i := 0; i < 50; i++ {
+	for range 50 {
 		log.addInfo("x")
 	}
 	if got := log.paneHeight(40); got != 12 {

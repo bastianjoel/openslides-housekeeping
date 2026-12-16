@@ -19,8 +19,7 @@ var pseudoVersionSuffix = regexp.MustCompile(`-\d{14}-([0-9a-f]{12})$`)
 // content. It handles require blocks as well as single line requires and
 // ignores trailing // indirect comments.
 func GoVersionFromGoMod(content []byte, modulePath string) (string, bool) {
-	lines := strings.Split(string(content), "\n")
-	for _, line := range lines {
+	for line := range strings.SplitSeq(string(content), "\n") {
 		trimmed := strings.TrimSpace(line)
 		if trimmed == "" || strings.HasPrefix(trimmed, "//") {
 			continue

@@ -14,8 +14,6 @@ import (
 // go and meta pin of the same repo into one go+meta item, while pins that
 // are aligned stay out of the plan and single-lag repos keep separate items.
 func TestPlanSyncCombined(t *testing.T) {
-	// Both targets are explicit SHAs, so the report only contributes the
-	// current pins.
 	const (
 		wantGo   = "1111111111111111111111111111111111111111"
 		wantMeta = "2222222222222222222222222222222222222222"
@@ -23,22 +21,7 @@ func TestPlanSyncCombined(t *testing.T) {
 		oldMeta  = "9999999999999999999999999999999999999999"
 	)
 
-	eng := newTestEngine(t, func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case pr404(w, r):
-		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/branches"):
-			// The service repos carry the branch.
-			writeJSON(w, `[{"name": "feature/vote", "commit": {"sha": "`+oldGo+`"}}]`)
-		case r.URL.Path == "/user":
-			writeJSON(w, `{"login": "tester"}`)
-		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/pulls"):
-			writeJSON(w, `[]`)
-		default:
-			t.Errorf("unexpected path %s %s", r.Method, r.URL.Path)
-			w.WriteHeader(http.StatusNotFound)
-		}
-	})
-
+	eng := newTestEngine(t, planSyncHandler(t, oldGo))
 	report := &BranchReport{
 		Branch: "feature/vote",
 		GoPins: []Pin{
@@ -56,36 +39,47 @@ func TestPlanSyncCombined(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PlanSync: %v", err)
 	}
+	assertCombinedPlanItems(t, plan.Items, wantGo, wantMeta, oldMeta)
+}
 
+func planSyncHandler(t *testing.T, branchSHA string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case pr404(w, r):
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/branches"):
+			writeJSON(w, `[{"name": "feature/vote", "commit": {"sha": "`+branchSHA+`"}}]`)
+		case r.URL.Path == "/user":
+			writeJSON(w, `{"login": "tester"}`)
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/pulls"):
+			writeJSON(w, `[]`)
+		default:
+			t.Errorf("unexpected path %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}
+}
+
+func assertCombinedPlanItems(t *testing.T, items []SyncItem, wantGo, wantMeta, oldMeta string) {
+	t.Helper()
 	var combined, cliMeta *SyncItem
-	for i, item := range plan.Items {
+	for i, item := range items {
 		switch {
 		case item.Repo == "openslides-search-service" && item.Kind == PinGoMeta:
-			combined = &plan.Items[i]
+			combined = &items[i]
 		case item.Repo == "openslides-cli" && item.Kind == PinMeta:
-			cliMeta = &plan.Items[i]
+			cliMeta = &items[i]
 		case item.Repo == "openslides-search-service":
 			t.Errorf("unexpected separate item for the combined repo: %+v", item)
 		}
 	}
-	if combined == nil {
-		t.Fatalf("no combined item in plan: %+v", plan.Items)
+	if combined == nil || cliMeta == nil {
+		t.Fatalf("combined=%v cliMeta=%v in items %+v", combined, cliMeta, items)
 	}
-	if combined.Target != wantGo || combined.MetaTarget != wantMeta {
-		t.Errorf("combined targets = %q / %q, want %q / %q", combined.Target, combined.MetaTarget, wantGo, wantMeta)
+	if combined.Target != wantGo || combined.MetaTarget != wantMeta || combined.MetaCurrent != oldMeta {
+		t.Errorf("combined = %+v, want targets %q/%q oldMeta %q", combined, wantGo, wantMeta, oldMeta)
 	}
-	if combined.MetaCurrent != oldMeta {
-		t.Errorf("combined MetaCurrent = %q, want %q", combined.MetaCurrent, oldMeta)
-	}
-	if combined.HeadBranch != "dep/update-go-meta-feature/vote" {
-		t.Errorf("HeadBranch = %q", combined.HeadBranch)
-	}
-	if combined.Action != ActionCreatePR {
-		t.Errorf("Action = %q, want %q", combined.Action, ActionCreatePR)
-	}
-	// cli lags only on meta: it must stay a separate meta item.
-	if cliMeta == nil {
-		t.Errorf("no separate meta item for openslides-cli: %+v", plan.Items)
+	if combined.HeadBranch != "dep/update-go-meta-feature/vote" || combined.Action != ActionCreatePR {
+		t.Errorf("unexpected combined branch/action: %+v", combined)
 	}
 }
 
@@ -165,7 +159,7 @@ func TestUpdateMetaPinUsesMetaTargetInCombinedMode(t *testing.T) {
 	run("update-index", "--add", "--cacheinfo", "160000,"+metaOld+",meta")
 	run("commit", "-m", "init")
 
-	eng := newTestEngine(t, func(w http.ResponseWriter, r *http.Request) {})
+	eng := newTestEngine(t, func(_ http.ResponseWriter, _ *http.Request) {})
 	item := SyncItem{
 		Repo:        "openslides-client",
 		Kind:        PinGoMeta,

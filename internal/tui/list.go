@@ -14,69 +14,54 @@ func scrollWindow(total, cursorLine, height int) (start, end, above, below int) 
 	if total <= 0 || height <= 0 {
 		return 0, 0, 0, 0
 	}
-	if cursorLine < 0 {
-		cursorLine = 0
-	}
-	if cursorLine >= total {
-		cursorLine = total - 1
-	}
+	cursorLine = clampInt(cursorLine, 0, total-1)
 	if total <= height {
 		return 0, total, 0, 0
 	}
-	if height == 1 {
-		return cursorLine, cursorLine + 1, 0, 0
-	}
-	if height == 2 {
-		if cursorLine == 0 {
-			return 0, 1, 0, total - 1
-		}
-		return cursorLine, cursorLine + 1, cursorLine, 0
+	if height <= 2 {
+		return tinyScrollWindow(total, cursorLine, height)
 	}
 
 	// Start with a small context below the cursor when room permits.
 	ctx := min(2, max(0, height/4))
-	start = max(0, cursorLine-height+1+ctx)
-	if start > cursorLine {
-		start = cursorLine
-	}
+	start = min(cursorLine, max(0, cursorLine-height+1+ctx))
+	start, end = fitScrollWindow(total, cursorLine, height, start)
+	return start, end, start, total - end
+}
 
+func tinyScrollWindow(total, cursorLine, height int) (start, end, above, below int) {
+	if height == 1 {
+		return cursorLine, cursorLine + 1, 0, 0
+	}
+	if cursorLine == 0 {
+		return 0, 1, 0, total - 1
+	}
+	return cursorLine, cursorLine + 1, cursorLine, 0
+}
+
+func fitScrollWindow(total, cursorLine, height, start int) (int, int) {
 	for {
 		topHint := 0
 		if start > 0 {
 			topHint = 1
 		}
-		avail := height - topHint
-		if avail < 1 {
-			avail = 1
-		}
-		end = min(total, start+avail)
-
-		// If rows remain below, reserve 1 row for the bottom indicator.
+		end := min(total, start+max(1, height-topHint))
 		if end < total && end-start > 1 {
 			end--
 		}
-
 		if cursorLine < start {
 			start = cursorLine
 			continue
 		}
-		if cursorLine >= end {
-			// Shift window down so cursorLine sits at the bottom of the
-			// visible content rows (accounting for both hints if needed).
-			bottomHint := 0
-			if cursorLine < total-1 {
-				bottomHint = 1
-			}
-			availNoBot := max(1, height-1-bottomHint)
-			start = max(0, cursorLine-availNoBot+1)
-			continue
+		if cursorLine < end {
+			return start, end
 		}
-		break
+		bottomHint := 0
+		if cursorLine < total-1 {
+			bottomHint = 1
+		}
+		start = max(0, cursorLine-max(1, height-1-bottomHint)+1)
 	}
-
-	above = start
-	below = total - end
-	return start, end, above, below
 }
 
 // filterBar provides a lightweight live substring filter input triggered by
@@ -138,9 +123,8 @@ func (f filterBar) Update(msg tea.Msg) (filterBar, tea.Cmd) {
 	if !f.active {
 		return f, nil
 	}
-	switch msg := msg.(type) {
-	case tea.KeyPressMsg:
-		switch msg.String() {
+	if keyMsg, ok := msg.(tea.KeyPressMsg); ok {
+		switch keyMsg.String() {
 		case "enter":
 			f.Stop()
 			return f, nil

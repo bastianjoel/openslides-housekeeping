@@ -150,7 +150,7 @@ func TestAlignSingularPluralMarkedGrammar(t *testing.T) {
 func TestAlignResponsiveNarrowAndOverflow(t *testing.T) {
 	th := NewTheme(true)
 	tab := newAlignTab(testDeps(t))
-	for i := 0; i < 20; i++ {
+	for i := range 20 {
 		b := fmt.Sprintf("branch-%02d", i)
 		tab.branches = append(tab.branches, b)
 	}

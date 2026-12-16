@@ -156,6 +156,7 @@ func newRootModel(deps Deps) Model {
 	}
 }
 
+// Init implements tea.Model.
 func (m Model) Init() tea.Cmd {
 	cmds := []tea.Cmd{
 		tea.RequestBackgroundColor,
@@ -215,113 +216,20 @@ func (m *Model) advanceConfirmQueue() {
 	m.activeConfirm = newConfirmModal(next)
 }
 
+// Update implements tea.Model.
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
-	switch msg := msg.(type) {
-	case tea.WindowSizeMsg:
-		m.width, m.height = msg.Width, msg.Height
-		return m, nil
-
-	case tea.BackgroundColorMsg:
-		m.theme = NewTheme(msg.IsDark())
-		return m, nil
-
-	case spinner.TickMsg:
-		if !m.working() {
-			m.spinnerRunning = false
-			return m, nil
-		}
-		var cmd tea.Cmd
-		m.spinner, cmd = m.spinner.Update(msg)
-		return m, cmd
-
-	case statusMsg:
-		return m, m.setStatus(msg.text, msg.isErr)
-
-	case statusExpireMsg:
-		if msg.seq == m.statusSeq && !m.statusIsErr {
-			m.status = ""
-		}
-		return m, nil
-
-	case confirmRequestMsg:
-		m.enqueueConfirm(msg.req)
-		return m, nil
-
-	case openURLMsg:
-		return m, m.withSpinner(openBrowserCmd(msg.url), m.setStatus("opened "+msg.url, false))
-
-	case openURLErrMsg:
-		return m, m.setStatus(fmt.Sprintf("open %s: %v", msg.url, msg.err), true)
-
-	case openInSyncMsg:
-		if len(m.tabs) > 2 {
-			if st, ok := m.tabs[2].(*syncTab); ok {
-				st.SetBranch(msg.branch)
-				m.tabs[2] = st
-			}
-			var cmd tea.Cmd
-			m, cmd = m.setActive(2)
-			statusCmd := m.setStatus("branch "+msg.branch+" loaded in Sync", false)
-			return m, m.withSpinner(cmd, statusCmd)
-		}
-		return m, nil
-
-	case dataMutatedMsg:
-		var cmds []tea.Cmd
-		if msg.refreshPRs && len(m.tabs) > 0 {
-			if pt, ok := m.tabs[0].(*prsTab); ok && !pt.loading {
-				var c tea.Cmd
-				m.tabs[0], c = pt.startReload()
-				cmds = append(cmds, c)
-			}
-		}
-		if msg.refreshPins && len(m.tabs) > 1 {
-			if at, ok := m.tabs[1].(*alignTab); ok && !at.loading {
-				var c tea.Cmd
-				m.tabs[1], c = at.refreshAfterMutation()
-				cmds = append(cmds, c)
-			}
-		}
-		return m, m.withSpinner(cmds...)
-
-	case askpassPromptMsg:
-		m.askpass = newAskpassModal(msg.prompt, msg.reply)
-		return m, nil
-
-	case logRequestMsg:
-		m.log.addRequest(msg.ev)
-		return m, m.withSpinner()
-
-	case logActionMsg:
-		m.log.handleAction(msg)
-		return m, m.withSpinner()
-
-	case logInfoMsg:
-		m.log.addInfo(string(msg))
-		return m, nil
-
-	case tea.PasteMsg:
-		if m.askpass != nil {
-			_, _, cmd := m.askpass.Update(msg)
-			return m, cmd
-		}
-		if m.activeConfirm != nil || m.help != nil {
-			return m, nil
-		}
-		return m.routeToActive(msg)
-
-	case tea.MouseClickMsg:
-		return m.handleMouseClick(msg)
-
-	case tea.MouseWheelMsg:
-		return m.handleMouseWheel(msg)
-
-	case tea.KeyPressMsg:
-		return m.handleKey(msg)
+	if next, cmd, handled := m.handleSystemMsg(msg); handled {
+		return next, cmd
+	}
+	if next, cmd, handled := m.handleDomainMsg(msg); handled {
+		return next, cmd
+	}
+	if next, cmd, handled := m.handleInputMsg(msg); handled {
+		return next, cmd
 	}
 
 	// Broadcast non-input async messages to all tabs so background work on
-	// inactive tabs completes and updates badges smoothly.
+	// inactive tabs completes smoothly.
 	var cmds []tea.Cmd
 	for i := range m.tabs {
 		updated, cmd := m.tabs[i].Update(msg, m.log.open)
@@ -333,8 +241,158 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, m.withSpinner(cmds...)
 }
 
+func (m Model) handleSystemMsg(msg tea.Msg) (tea.Model, tea.Cmd, bool) {
+	switch msg := msg.(type) {
+	case tea.WindowSizeMsg:
+		m.width, m.height = msg.Width, msg.Height
+		return m, nil, true
+	case tea.BackgroundColorMsg:
+		m.theme = NewTheme(msg.IsDark())
+		return m, nil, true
+	case spinner.TickMsg:
+		return m.handleSpinnerTick(msg)
+	default:
+		return m.handleStatusOrLinkMsg(msg)
+	}
+}
+
+func (m Model) handleStatusOrLinkMsg(msg tea.Msg) (tea.Model, tea.Cmd, bool) {
+	switch msg := msg.(type) {
+	case statusMsg:
+		return m, m.setStatus(msg.text, msg.isErr), true
+	case statusExpireMsg:
+		if msg.seq == m.statusSeq && !m.statusIsErr {
+			m.status = ""
+		}
+		return m, nil, true
+	case confirmRequestMsg:
+		m.enqueueConfirm(msg.req)
+		return m, nil, true
+	case openURLMsg:
+		return m, m.withSpinner(openBrowserCmd(msg.url), m.setStatus("opened "+msg.url, false)), true
+	case openURLErrMsg:
+		return m, m.setStatus(fmt.Sprintf("open %s: %v", msg.url, msg.err), true), true
+	default:
+		return m, nil, false
+	}
+}
+
+func (m Model) handleDomainMsg(msg tea.Msg) (tea.Model, tea.Cmd, bool) {
+	switch msg := msg.(type) {
+	case openInSyncMsg:
+		next, cmd := m.handleOpenInSync(msg)
+		return next, cmd, true
+	case dataMutatedMsg:
+		return m, m.handleDataMutated(msg), true
+	case askpassPromptMsg:
+		m.askpass = newAskpassModal(msg.prompt, msg.reply)
+		return m, nil, true
+	case logRequestMsg:
+		m.log.addRequest(msg.ev)
+		return m, m.withSpinner(), true
+	case logActionMsg:
+		m.log.handleAction(msg)
+		return m, m.withSpinner(), true
+	case logInfoMsg:
+		m.log.addInfo(string(msg))
+		return m, nil, true
+	default:
+		return m, nil, false
+	}
+}
+
+func (m Model) handleInputMsg(msg tea.Msg) (tea.Model, tea.Cmd, bool) {
+	switch msg := msg.(type) {
+	case tea.PasteMsg:
+		next, cmd := m.handlePaste(msg)
+		return next, cmd, true
+	case tea.MouseClickMsg:
+		next, cmd := m.handleMouseClick(msg)
+		return next, cmd, true
+	case tea.MouseWheelMsg:
+		next, cmd := m.handleMouseWheel(msg)
+		return next, cmd, true
+	case tea.KeyPressMsg:
+		next, cmd := m.handleKey(msg)
+		return next, cmd, true
+	default:
+		return m, nil, false
+	}
+}
+
+func (m Model) handleSpinnerTick(msg spinner.TickMsg) (tea.Model, tea.Cmd, bool) {
+	if !m.working() {
+		m.spinnerRunning = false
+		return m, nil, true
+	}
+	var cmd tea.Cmd
+	m.spinner, cmd = m.spinner.Update(msg)
+	return m, cmd, true
+}
+
+func (m Model) handleOpenInSync(msg openInSyncMsg) (tea.Model, tea.Cmd) {
+	if len(m.tabs) <= 2 {
+		return m, nil
+	}
+	if st, ok := m.tabs[2].(*syncTab); ok {
+		st.SetBranch(msg.branch)
+		m.tabs[2] = st
+	}
+	m, cmd := m.setActive(2)
+	statusCmd := m.setStatus("branch "+msg.branch+" loaded in Sync", false)
+	return m, m.withSpinner(cmd, statusCmd)
+}
+
+func (m Model) handleDataMutated(msg dataMutatedMsg) tea.Cmd {
+	var cmds []tea.Cmd
+	if msg.refreshPRs && len(m.tabs) > 0 {
+		if pt, ok := m.tabs[0].(*prsTab); ok && !pt.loading {
+			var c tea.Cmd
+			m.tabs[0], c = pt.startReload()
+			cmds = append(cmds, c)
+		}
+	}
+	if msg.refreshPins && len(m.tabs) > 1 {
+		if at, ok := m.tabs[1].(*alignTab); ok && !at.loading {
+			var c tea.Cmd
+			m.tabs[1], c = at.refreshAfterMutation()
+			cmds = append(cmds, c)
+		}
+	}
+	return m.withSpinner(cmds...)
+}
+
+func (m Model) handlePaste(msg tea.PasteMsg) (tea.Model, tea.Cmd) {
+	if m.askpass != nil {
+		_, _, cmd := m.askpass.Update(msg)
+		return m, cmd
+	}
+	if m.hasModal() {
+		return m, nil
+	}
+	return m.routeToActive(msg)
+}
+
 func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
-	// 1. SSH passphrase prompt has highest modal priority.
+	if next, cmd, handled := m.handleModalKey(msg); handled {
+		return next, cmd
+	}
+	if key.Matches(msg, globalKeys.ForceQuit) {
+		return m, tea.Quit
+	}
+	if next, cmd, handled := m.handleFocusedLogKey(msg); handled {
+		return next, cmd
+	}
+	if m.tabs[m.active].InterceptsKeys() {
+		return m.routeToActive(msg)
+	}
+	if next, cmd, handled := m.handleGlobalShortcut(msg); handled {
+		return next, cmd
+	}
+	return m.routeToActive(msg)
+}
+
+func (m Model) handleModalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd, bool) {
 	if m.askpass != nil {
 		done, answer, cmd := m.askpass.Update(msg)
 		if done {
@@ -343,105 +401,99 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			if reply != nil {
 				reply <- answer
 			}
-			return m, nil
+			return m, nil, true
 		}
-		return m, cmd
+		return m, cmd, true
 	}
-
-	// 2. Active confirmation modal.
 	if m.activeConfirm != nil {
 		switch m.activeConfirm.Update(msg) {
 		case confirmAccepted:
 			cmd := m.activeConfirm.req.OnConfirm
 			m.advanceConfirmQueue()
-			return m, m.withSpinner(cmd)
+			return m, m.withSpinner(cmd), true
 		case confirmDeclined:
 			cmd := m.activeConfirm.req.OnCancel
 			m.advanceConfirmQueue()
 			statusCmd := m.setStatus("cancelled", false)
-			return m, m.withSpinner(cmd, statusCmd)
+			return m, m.withSpinner(cmd, statusCmd), true
 		default:
-			return m, nil
+			return m, nil, true
 		}
 	}
-
-	// 3. Help overlay.
 	if m.help != nil {
 		closeHelp, cmd := m.help.Update(msg)
 		if closeHelp {
 			m.help = nil
-			return m, nil
+			return m, nil, true
 		}
-		return m, cmd
+		return m, cmd, true
 	}
+	return m, nil, false
+}
 
-	// 4. Universal Ctrl+C force quit always works.
-	if key.Matches(msg, globalKeys.ForceQuit) {
-		return m, tea.Quit
+func (m Model) handleFocusedLogKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd, bool) {
+	if !m.log.open || !m.log.focused {
+		return m, nil, false
 	}
-
-	// 5. Focused Activity Log drawer captures navigation/filter keys.
-	if m.log.open && m.log.focused {
-		if key.Matches(msg, logKeys.Unfocus) {
-			m.log.focused = false
-			return m, nil
-		}
-		if key.Matches(msg, globalKeys.ToggleLog) {
-			m.log.open = false
-			m.log.focused = false
-			return m, nil
-		}
-		if key.Matches(msg, globalKeys.Quit) {
-			return m, tea.Quit
-		}
-		if key.Matches(msg, globalKeys.Help) {
-			m.openHelp()
-			return m, nil
-		}
-		var cmd tea.Cmd
-		m.log, cmd = m.log.Update(msg)
-		return m, cmd
-	}
-
-	// 6. Active tab text inputs / filter bars intercept typing keys first.
-	if m.tabs[m.active].InterceptsKeys() {
-		return m.routeToActive(msg)
-	}
-
-	// 7. Global chrome shortcuts.
 	switch {
+	case key.Matches(msg, logKeys.Unfocus):
+		m.log.focused = false
+		return m, nil, true
+	case key.Matches(msg, globalKeys.ToggleLog):
+		m.log.open = false
+		m.log.focused = false
+		return m, nil, true
 	case key.Matches(msg, globalKeys.Quit):
-		return m, tea.Quit
+		return m, tea.Quit, true
 	case key.Matches(msg, globalKeys.Help):
 		m.openHelp()
-		return m, nil
-	case key.Matches(msg, globalKeys.Tab1):
-		return m.setActive(0)
-	case key.Matches(msg, globalKeys.Tab2):
-		return m.setActive(1)
-	case key.Matches(msg, globalKeys.Tab3):
-		return m.setActive(2)
-	case key.Matches(msg, globalKeys.Tab4):
-		return m.setActive(3)
+		return m, nil, true
+	default:
+		var cmd tea.Cmd
+		m.log, cmd = m.log.Update(msg)
+		return m, cmd, true
+	}
+}
+
+func (m Model) handleGlobalShortcut(msg tea.KeyPressMsg) (tea.Model, tea.Cmd, bool) {
+	tabKeys := [4]key.Binding{globalKeys.Tab1, globalKeys.Tab2, globalKeys.Tab3, globalKeys.Tab4}
+	for i, b := range tabKeys {
+		if key.Matches(msg, b) {
+			next, cmd := m.setActive(i)
+			return next, cmd, true
+		}
+	}
+	switch {
 	case key.Matches(msg, globalKeys.NextTab):
-		return m.setActive((m.active + 1) % len(m.tabs))
+		next, cmd := m.setActive((m.active + 1) % len(m.tabs))
+		return next, cmd, true
 	case key.Matches(msg, globalKeys.PrevTab):
-		return m.setActive((m.active + len(m.tabs) - 1) % len(m.tabs))
+		next, cmd := m.setActive((m.active + len(m.tabs) - 1) % len(m.tabs))
+		return next, cmd, true
+	}
+	return m.handleChromeActionKey(msg)
+}
+
+func (m Model) handleChromeActionKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd, bool) {
+	switch {
+	case key.Matches(msg, globalKeys.Quit):
+		return m, tea.Quit, true
+	case key.Matches(msg, globalKeys.Help):
+		m.openHelp()
+		return m, nil, true
 	case key.Matches(msg, globalKeys.ToggleLog):
 		m.log.open = !m.log.open
 		if !m.log.open {
 			m.log.focused = false
 		}
-		return m, nil
+		return m, nil, true
 	case key.Matches(msg, globalKeys.FocusLog):
-		if !m.log.open {
-			m.log.open = true
-		}
+		m.log.open = true
 		m.log.focused = !m.log.focused
-		return m, nil
+		return m, nil, true
+	default:
+		return m, nil, false
 	}
-
-	return m.routeToActive(msg)
 }
 
 func (m *Model) openHelp() {
@@ -456,38 +508,53 @@ func (m *Model) openHelp() {
 	m.help = newHelpModal(m.tabs[m.active].Name(), sections)
 }
 
-func (m Model) handleMouseClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) {
-	if m.askpass != nil || m.activeConfirm != nil || m.help != nil {
-		return m, nil
-	}
-	mouse := msg.Mouse()
-	if mouse.Button != tea.MouseLeft {
-		return m, nil
-	}
-	if m.width < minTerminalWidth || m.height < minTerminalHeight {
-		return m, nil
-	}
+func (m Model) hasModal() bool {
+	return m.askpass != nil || m.activeConfirm != nil || m.help != nil
+}
 
-	headerStr, hits := renderHeader(m.theme, m.deps.Cfg.Org, m.deps.Eng.GitHub().Authenticated(), m.tabs, m.active, m.width)
-	headerH := lipgloss.Height(headerStr)
+func (m Model) gridTooSmall() bool {
+	return m.width < minTerminalWidth || m.height < minTerminalHeight
+}
+
+func (m Model) chromeMetrics() (header string, headerH, contentH int, hits []tabHitZone) {
+	header, hits = renderHeader(m.theme, m.deps.Cfg.Org, m.deps.Eng.GitHub().Authenticated(), m.tabs, m.active, m.width)
+	headerH = lipgloss.Height(header)
+	contentH = m.contentHeight(headerH)
+	return header, headerH, contentH, hits
+}
+
+func (m Model) inLogRegion(y, headerH, contentH int) bool {
+	if !m.log.open {
+		return false
+	}
+	tabH := max(1, contentH-m.log.paneHeight(contentH))
+	return y >= headerH+tabH && y < headerH+contentH
+}
+
+func (m Model) tabHitAt(hits []tabHitZone, x, y int) (int, bool) {
 	for _, h := range hits {
-		if mouse.Y == h.Y && mouse.X >= h.X1 && mouse.X < h.X2 {
-			m.log.focused = false
-			return m.setActive(h.Index)
+		if y == h.Y && x >= h.X1 && x < h.X2 {
+			return h.Index, true
 		}
 	}
+	return 0, false
+}
 
-	contentH := m.contentHeight(headerH)
-	if m.log.open {
-		paneH := m.log.paneHeight(contentH)
-		tabH := max(1, contentH-paneH)
-		if mouse.Y >= headerH+tabH && mouse.Y < headerH+contentH {
-			m.log.focused = true
-			return m, nil
-		}
+func (m Model) handleMouseClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) {
+	mouse := msg.Mouse()
+	if m.hasModal() || mouse.Button != tea.MouseLeft || m.gridTooSmall() {
+		return m, nil
+	}
+	_, headerH, contentH, hits := m.chromeMetrics()
+	if idx, ok := m.tabHitAt(hits, mouse.X, mouse.Y); ok {
+		m.log.focused = false
+		return m.setActive(idx)
+	}
+	if m.inLogRegion(mouse.Y, headerH, contentH) {
+		m.log.focused = true
+		return m, nil
 	}
 	m.log.focused = false
-
 	if mouse.Y >= headerH && mouse.Y < headerH+contentH {
 		rel := mouse
 		rel.Y = mouse.Y - headerH
@@ -501,27 +568,16 @@ func (m Model) handleMouseWheel(msg tea.MouseWheelMsg) (tea.Model, tea.Cmd) {
 		_, cmd := m.help.Update(msg)
 		return m, cmd
 	}
-	if m.askpass != nil || m.activeConfirm != nil {
+	if m.askpass != nil || m.activeConfirm != nil || m.gridTooSmall() {
 		return m, nil
 	}
-	if m.width < minTerminalWidth || m.height < minTerminalHeight {
-		return m, nil
-	}
-	headerStr, _ := renderHeader(m.theme, m.deps.Cfg.Org, m.deps.Eng.GitHub().Authenticated(), m.tabs, m.active, m.width)
-	headerH := lipgloss.Height(headerStr)
-	contentH := m.contentHeight(headerH)
+	_, headerH, contentH, _ := m.chromeMetrics()
 	mouse := msg.Mouse()
-
-	if m.log.open {
-		paneH := m.log.paneHeight(contentH)
-		tabH := max(1, contentH-paneH)
-		if m.log.focused || (mouse.Y >= headerH+tabH && mouse.Y < headerH+contentH) {
-			var cmd tea.Cmd
-			m.log, cmd = m.log.Update(msg)
-			return m, cmd
-		}
+	if m.log.open && (m.log.focused || m.inLogRegion(mouse.Y, headerH, contentH)) {
+		var cmd tea.Cmd
+		m.log, cmd = m.log.Update(msg)
+		return m, cmd
 	}
-
 	if mouse.Y >= headerH && mouse.Y < headerH+contentH {
 		rel := mouse
 		rel.Y = mouse.Y - headerH
@@ -555,6 +611,7 @@ func (m Model) contentHeight(headerH int) int {
 	return h
 }
 
+// View implements tea.Model.
 func (m Model) View() tea.View {
 	v := tea.NewView(m.layout())
 	v.AltScreen = true
@@ -572,16 +629,37 @@ func (m Model) layout() string {
 	if m.width == 0 || m.height == 0 {
 		return "starting…"
 	}
-	if m.width < minTerminalWidth || m.height < minTerminalHeight {
+	if m.gridTooSmall() {
 		hint := fmt.Sprintf("terminal too small — need at least %d×%d (now %d×%d), resize to continue",
 			minTerminalWidth, minTerminalHeight, m.width, m.height)
 		return lipgloss.Place(m.width, m.height, lipgloss.Center, lipgloss.Center, m.theme.Dim.Render(hint))
 	}
 
-	header, _ := renderHeader(m.theme, m.deps.Cfg.Org, m.deps.Eng.GitHub().Authenticated(), m.tabs, m.active, m.width)
-	headerH := lipgloss.Height(header)
-	contentH := m.contentHeight(headerH)
+	header, _, contentH, _ := m.chromeMetrics()
+	content := m.renderContentArea(contentH)
+	footer := renderFooter(
+		m.theme,
+		m.width,
+		m.working(),
+		m.spinner.View(),
+		m.status,
+		m.statusIsErr,
+		m.tabs[m.active].InfoLabel(),
+		m.activeFooterBindings(),
+	)
 
+	return fitLines(lipgloss.JoinVertical(lipgloss.Left, header, content, footer), m.height)
+}
+
+func (m Model) renderContentArea(contentH int) string {
+	switch {
+	case m.askpass != nil:
+		return m.askpass.View(m.theme, m.width, contentH)
+	case m.activeConfirm != nil:
+		return m.activeConfirm.View(m.theme, m.width, contentH)
+	case m.help != nil:
+		return m.help.View(m.theme, m.width, contentH)
+	}
 	var content string
 	if m.log.open {
 		paneH := m.log.paneHeight(contentH)
@@ -592,19 +670,12 @@ func (m Model) layout() string {
 	} else {
 		content = m.tabs[m.active].View(m.theme, m.width, contentH)
 	}
-	content = fitLines(content, contentH)
+	return fitLines(content, contentH)
+}
 
-	if m.askpass != nil {
-		content = m.askpass.View(m.theme, m.width, contentH)
-	} else if m.activeConfirm != nil {
-		content = m.activeConfirm.View(m.theme, m.width, contentH)
-	} else if m.help != nil {
-		content = m.help.View(m.theme, m.width, contentH)
-	}
-
-	bindings := m.tabs[m.active].FooterBindings()
+func (m Model) activeFooterBindings() []key.Binding {
 	if m.log.open && m.log.focused {
-		bindings = []key.Binding{
+		return []key.Binding{
 			navKeys.Down,
 			logKeys.CycleFilter,
 			logKeys.Clear,
@@ -612,18 +683,7 @@ func (m Model) layout() string {
 			globalKeys.ToggleLog,
 		}
 	}
-	footer := renderFooter(
-		m.theme,
-		m.width,
-		m.working(),
-		m.spinner.View(),
-		m.status,
-		m.statusIsErr,
-		m.tabs[m.active].InfoLabel(),
-		bindings,
-	)
-
-	return fitLines(lipgloss.JoinVertical(lipgloss.Left, header, content, footer), m.height)
+	return m.tabs[m.active].FooterBindings()
 }
 
 func openBrowserCmd(url string) tea.Cmd {

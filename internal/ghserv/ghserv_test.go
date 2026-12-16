@@ -96,7 +96,7 @@ func TestEnsureForkCreatesAndWaits(t *testing.T) {
 	})
 
 	var notes []string
-	login, err := s.EnsureFork(context.Background(), "openslides-go", func(format string, args ...any) {
+	login, err := s.EnsureFork(context.Background(), "openslides-go", func(format string, _ ...any) {
 		notes = append(notes, format)
 	})
 	if err != nil {
