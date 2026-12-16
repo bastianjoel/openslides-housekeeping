@@ -1,0 +1,33 @@
+version: 2
+updates:
+  - package-ecosystem: "gomod"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    reviewers:
+      - "bastianjoel"
+    assignees:
+      - "bastianjoel"
+    groups:
+      # The bubbletea ecosystem moves as a unit; one PR instead of a handful.
+      charm:
+        patterns:
+          - "charm.land/*"
+          - "github.com/charmbracelet/*"
+      go-github:
+        patterns:
+          - "github.com/google/go-github/*"
+    ignore:
+      # CI pins the Go patch release in continuous-integration.yml (stdlib
+      # security fixes); toolchain bumps stay a deliberate manual decision.
+      - dependency-name: "go"
+      - dependency-name: "toolchain"
+
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    reviewers:
+      - "bastianjoel"
+    assignees:
+      - "bastianjoel"
