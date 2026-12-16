@@ -3,7 +3,6 @@ package tui
 import (
 	"context"
 	"fmt"
-	"sort"
 	"strings"
 	"time"
 
@@ -11,6 +10,7 @@ import (
 	"charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 
+	"github.com/OpenSlides/openslides-housekeeping/internal/config"
 	"github.com/OpenSlides/openslides-housekeeping/internal/ghserv"
 	"github.com/OpenSlides/openslides-housekeeping/internal/housekeeping"
 )
@@ -39,6 +39,7 @@ func (f prStatusFilter) String() string {
 
 type prsTab struct {
 	deps      Deps
+	wf        workflowSnapshot
 	entries   []housekeeping.PRWithChecks
 	cursor    int
 	expanded  map[string]bool // repo#number -> show details
@@ -129,6 +130,8 @@ func (t *prsTab) FooterBindings() []key.Binding {
 		navKeys.Filter,
 		navKeys.CycleFilter,
 		navKeys.OpenBrowser,
+		jumpKeys.Pins,
+		jumpKeys.Features,
 		navKeys.Refresh,
 	}
 	if len(t.marked) > 0 {
@@ -159,6 +162,9 @@ func (t *prsTab) HelpSections() []helpSection {
 				navKeys.ClearMarks,
 				prKeys.Merge,
 				prKeys.Rerun,
+				jumpKeys.Pins,
+				jumpKeys.Sync,
+				jumpKeys.Features,
 				navKeys.OpenBrowser,
 				navKeys.Refresh,
 			},
@@ -305,7 +311,7 @@ func (t *prsTab) handleRepoMsg(msg prsRepoMsg) tea.Cmd {
 		return setStatusCmd(fmt.Sprintf("update PRs of %s: %v", msg.repo, msg.err), true)
 	}
 	sel := t.selectedKey()
-	t.entries = replaceRepoEntries(t.entries, msg.repo, msg.entries)
+	t.entries = replaceRepoEntriesWithConfig(t.deps.Cfg, t.entries, msg.repo, msg.entries)
 	t.restoreCursorByKey(sel)
 	return nil
 }
@@ -336,7 +342,7 @@ func (t *prsTab) handleMergeDone(msg mergeDoneMsg) tea.Cmd {
 	_, reloadCmd := t.startReload()
 	return tea.Batch(
 		setStatusCmd(fmt.Sprintf("merged %s/%s#%d (%s)", t.deps.Cfg.Org, msg.repo, msg.number, housekeeping.ShortSHA(msg.sha)), false),
-		dataMutatedCmd(false, true),
+		dataMutatedCmd(false, true, false),
 		reloadCmd,
 	)
 }
@@ -352,7 +358,7 @@ func (t *prsTab) handleBulkMergeDone(msg bulkMergeDoneMsg) tea.Cmd {
 	}
 	var mutateCmd tea.Cmd
 	if len(msg.merged) > 0 {
-		mutateCmd = dataMutatedCmd(false, true)
+		mutateCmd = dataMutatedCmd(false, true, false)
 	}
 	return tea.Batch(statusCmd, mutateCmd, reloadCmd)
 }
@@ -435,8 +441,32 @@ func (t *prsTab) handleActionKey(msg tea.KeyPressMsg) tea.Cmd {
 		{navKeys.ClearMarks, t.clearMarksCmd},
 		{prKeys.Merge, t.requestMerge},
 		{prKeys.Rerun, t.requestRestart},
+		{jumpKeys.Pins, t.jumpToPinsCmd},
+		{jumpKeys.Sync, t.jumpToSyncCmd},
+		{jumpKeys.Features, t.jumpToFeaturesCmd},
 	})
 	return cmd
+}
+
+func (t *prsTab) jumpToPinsCmd() tea.Cmd {
+	if e, ok := t.selected(); ok {
+		return openInPinsCmd(e.Info.BaseRef)
+	}
+	return openInPinsCmd("")
+}
+
+func (t *prsTab) jumpToSyncCmd() tea.Cmd {
+	if e, ok := t.selected(); ok && e.Info.BaseRef != "" {
+		return openInSyncCmd(e.Info.BaseRef)
+	}
+	return nil
+}
+
+func (t *prsTab) jumpToFeaturesCmd() tea.Cmd {
+	if e, ok := t.selected(); ok && strings.HasPrefix(e.Info.BaseRef, t.deps.Cfg.FeaturePrefix) {
+		return openInFeaturesCmd(e.Info.BaseRef)
+	}
+	return openInFeaturesCmd("")
 }
 
 func (t *prsTab) refreshCmd() tea.Cmd {
@@ -609,8 +639,12 @@ func (t *prsTab) restoreCursorByKey(sel string) {
 }
 
 // replaceRepoEntries swaps the entries of one repo for the fresh ones and
-// keeps the whole list sorted by base branch group, repo and number.
+// keeps the whole list sorted by base branch group and dependency order.
 func replaceRepoEntries(entries []housekeeping.PRWithChecks, repo string, fresh []housekeeping.PRWithChecks) []housekeeping.PRWithChecks {
+	return replaceRepoEntriesWithConfig(nil, entries, repo, fresh)
+}
+
+func replaceRepoEntriesWithConfig(cfg *config.Config, entries []housekeeping.PRWithChecks, repo string, fresh []housekeeping.PRWithChecks) []housekeeping.PRWithChecks {
 	out := make([]housekeeping.PRWithChecks, 0, len(entries)+len(fresh))
 	for _, e := range entries {
 		if e.Info.Repo != repo {
@@ -618,20 +652,8 @@ func replaceRepoEntries(entries []housekeeping.PRWithChecks, repo string, fresh 
 		}
 	}
 	out = append(out, fresh...)
-	sort.Slice(out, func(i, j int) bool {
-		if ki, kj := prBaseGroupKey(out[i]), prBaseGroupKey(out[j]); ki != kj {
-			return ki < kj
-		}
-		if out[i].Info.Repo != out[j].Info.Repo {
-			return out[i].Info.Repo < out[j].Info.Repo
-		}
-		return out[i].Info.Number < out[j].Info.Number
-	})
+	housekeeping.SortPRsByDependency(cfg, out)
 	return out
-}
-
-func prBaseGroupKey(e housekeeping.PRWithChecks) string {
-	return housekeeping.BranchSortKey(e.Info.BaseRef)
 }
 
 func (t *prsTab) toggleMarked(e housekeeping.PRWithChecks) {
@@ -717,7 +739,7 @@ func (t *prsTab) requestMerge() tea.Cmd {
 	send := t.deps.Send
 	info := e.Info
 	title := fmt.Sprintf("Merge %s/%s#%d?", t.deps.Cfg.Org, info.Repo, info.Number)
-	body := info.Title
+	body := appendOrderWarnings(info.Title, housekeeping.PRMergeOrderWarnings(t.deps.Cfg, []housekeeping.PRWithChecks{e}, t.entries, t.wf.Features))
 	label := fmt.Sprintf("merge %s#%d", info.Repo, info.Number)
 	run := func() tea.Msg {
 		if send != nil {
@@ -766,10 +788,11 @@ func (t *prsTab) requestBulkMerge() tea.Cmd {
 	}
 
 	lines := t.bulkMergeConfirmLines(entries, blocked)
+	body := appendOrderWarnings(strings.Join(lines[1:], "\n"), housekeeping.PRMergeOrderWarnings(t.deps.Cfg, entries, t.entries, t.wf.Features))
 	t.busy = "merging"
 	return requestConfirmCmd(confirmRequest{
 		Title:        lines[0],
-		Body:         strings.Join(lines[1:], "\n"),
+		Body:         body,
 		ConfirmLabel: "Merge",
 		Destructive:  true,
 		OnConfirm:    t.executeBulkMergeCmd(entries),
@@ -785,6 +808,7 @@ func (t *prsTab) partitionMarkedMergeTargets() (mergeable []housekeeping.PRWithC
 		}
 		mergeable = append(mergeable, e)
 	}
+	housekeeping.SortPRsByDependency(t.deps.Cfg, mergeable)
 	return mergeable, blocked
 }
 
@@ -990,7 +1014,7 @@ func (t *prsTab) renderDisplayLines(th Theme, width int) ([]prDisplayRow, int) {
 	for i, e := range visible {
 		if e.Info.BaseRef != lastBase {
 			lastBase = e.Info.BaseRef
-			rows = appendPRGroupHeader(rows, th, e.Info.BaseRef, groupCount[e.Info.BaseRef], width)
+			rows = t.appendPRGroupHeader(rows, th, e.Info.BaseRef, groupCount[e.Info.BaseRef], visible, width)
 		}
 		isSelected := i == t.cursor
 		if isSelected {
@@ -1000,18 +1024,44 @@ func (t *prsTab) renderDisplayLines(th Theme, width int) ([]prDisplayRow, int) {
 		marked := t.marked[entryKey(e.Info.Repo, e.Info.Number)]
 		rows = append(rows, renderPRRow(th, e, i, isSelected, expanded, marked, repoW, titleW, checksW, width))
 		if expanded {
-			rows = appendPRExpandedLines(rows, th, e, width)
+			rows = t.appendPRExpandedLines(rows, th, e, width)
 		}
 	}
 	return rows, cursorLine
 }
 
-func appendPRGroupHeader(rows []prDisplayRow, th Theme, baseRef string, count, width int) []prDisplayRow {
+func (t *prsTab) appendPRGroupHeader(rows []prDisplayRow, th Theme, baseRef string, count int, visible []housekeeping.PRWithChecks, width int) []prDisplayRow {
 	if len(rows) > 0 {
 		rows = append(rows, prDisplayRow{text: "", entryIdx: -1})
 	}
 	label := fmt.Sprintf(" %s · %d PR%s", strings.ToUpper(baseRef), count, plural(count))
+	if tag := t.groupOrderTag(baseRef, visible); tag != "" {
+		label += " · " + tag
+	}
 	return append(rows, prDisplayRow{text: th.GroupHeader.Render(clampLine(label, width)), entryIdx: -1})
+}
+
+func (t *prsTab) groupOrderTag(baseRef string, visible []housekeeping.PRWithChecks) string {
+	if len(housekeeping.FeatureBehindForBranch(t.deps.Cfg, baseRef, t.wf.Features)) > 0 {
+		return "⚠ behind main (F: Features)"
+	}
+	hasGoMeta, hasServiceGo := false, false
+	for _, e := range visible {
+		if e.Info.BaseRef != baseRef {
+			continue
+		}
+		kind := housekeeping.PRPinKind(e.Info.HeadRef, e.Info.Title)
+		if e.Info.Repo == t.deps.Cfg.GoRepo && kind == housekeeping.PinMeta {
+			hasGoMeta = true
+		}
+		if housekeeping.RepoTier(t.deps.Cfg, e.Info.Repo) == 2 && (kind == housekeeping.PinGo || kind == housekeeping.PinGoMeta) {
+			hasServiceGo = true
+		}
+	}
+	if hasGoMeta && hasServiceGo {
+		return fmt.Sprintf("merge %s meta first", t.deps.Cfg.GoRepo)
+	}
+	return ""
 }
 
 func renderPRRow(th Theme, e housekeeping.PRWithChecks, idx int, isSelected, expanded, marked bool, repoW, titleW, checksW, width int) prDisplayRow {
@@ -1041,9 +1091,12 @@ func renderPRRow(th Theme, e housekeeping.PRWithChecks, idx int, isSelected, exp
 	return prDisplayRow{text: line, entryIdx: idx, isCursor: isSelected}
 }
 
-func appendPRExpandedLines(rows []prDisplayRow, th Theme, e housekeeping.PRWithChecks, width int) []prDisplayRow {
+func (t *prsTab) appendPRExpandedLines(rows []prDisplayRow, th Theme, e housekeeping.PRWithChecks, width int) []prDisplayRow {
 	for _, dl := range prDetailLines(th, e, width) {
 		rows = append(rows, prDisplayRow{text: dl, entryIdx: -1})
+	}
+	for _, w := range housekeeping.PRMergeOrderWarnings(t.deps.Cfg, []housekeeping.PRWithChecks{e}, t.entries, t.wf.Features) {
+		rows = append(rows, prDisplayRow{text: clampLine("        "+th.Warn.Render("⚠ Order: "+w), width), entryIdx: -1})
 	}
 	for _, cl := range checkDetailLines(th, e.Checks, width) {
 		rows = append(rows, prDisplayRow{text: cl, entryIdx: -1})

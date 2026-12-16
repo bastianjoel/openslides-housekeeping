@@ -140,6 +140,19 @@ var featureKeys = featureKeyMap{
 	ToggleStale: key.NewBinding(key.WithKeys("s"), key.WithHelp("s", "stale")),
 }
 
+// jumpKeyMap holds cross-tab workflow jump bindings.
+type jumpKeyMap struct {
+	Features key.Binding
+	Pins     key.Binding
+	Sync     key.Binding
+}
+
+var jumpKeys = jumpKeyMap{
+	Features: key.NewBinding(key.WithKeys("F"), key.WithHelp("F", "Features")),
+	Pins:     key.NewBinding(key.WithKeys("P"), key.WithHelp("P", "Pins")),
+	Sync:     key.NewBinding(key.WithKeys("S"), key.WithHelp("S", "Sync")),
+}
+
 // logKeyMap holds bindings when the Activity Log drawer is focused.
 type logKeyMap struct {
 	CycleFilter key.Binding

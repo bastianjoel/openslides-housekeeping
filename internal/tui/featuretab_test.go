@@ -205,3 +205,30 @@ func TestFeatureTabViewRenders(t *testing.T) {
 		}
 	}
 }
+
+func TestFeatureTabOrderWarningAndJumps(t *testing.T) {
+	tab := newFeatureTab(testDeps(t))
+	tab.branches = []housekeeping.FeatureBranch{
+		{Repo: "openslides-go", Name: "feature/vote", Behind: 3},
+		{Repo: "OpenSlides", Name: "feature/vote", Behind: 2},
+	}
+	tab.cursor = "OpenSlides/feature/vote"
+
+	// Updating OpenSlides alone while openslides-go is behind warns and defaults to Cancel.
+	_, cmd := tab.Update(keyRune('u'), false)
+	cm := evalCmd(t, cmd).(confirmRequestMsg)
+	if !cm.req.Destructive || !strings.Contains(cm.req.Body, "Order warning:") || !strings.Contains(cm.req.Body, "openslides-go") {
+		t.Errorf("expected upstream order warning, got %+v", cm.req)
+	}
+	_, _ = tab.Update(cm.req.OnCancel(), false)
+
+	// P jumps to Pins; S jumps to Sync.
+	_, pCmd := tab.Update(keyRune('P'), false)
+	if pm, ok := evalCmd(t, pCmd).(openInPinsMsg); !ok || pm.branch != "feature/vote" {
+		t.Fatalf("P did not emit openInPinsMsg(feature/vote): %+v", pm)
+	}
+	_, sCmd := tab.Update(keyRune('S'), false)
+	if sm, ok := evalCmd(t, sCmd).(openInSyncMsg); !ok || sm.branch != "feature/vote" {
+		t.Fatalf("S did not emit openInSyncMsg(feature/vote): %+v", sm)
+	}
+}

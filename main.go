@@ -243,23 +243,27 @@ func (c mergeCmd) Run(ac appCtx, cli *CLI) error {
 	if err != nil {
 		return err
 	}
-	targets, err := c.collectTargets(ctx, eng)
+	targets, allOpen, err := c.collectTargets(ctx, eng)
 	if err != nil {
 		return err
 	}
 	if len(targets) == 0 {
 		return fmt.Errorf("no PRs selected; pass repo#number arguments or --all")
 	}
-	mergeable := c.filterMergeable(eng.GitHub().Cfg().Org, targets)
+	cfg := eng.GitHub().Cfg()
+	mergeable := c.filterMergeable(cfg.Org, targets)
 	if len(mergeable) == 0 {
 		fmt.Println("nothing to merge")
 		return nil
 	}
+	housekeeping.SortPRsByDependency(cfg, mergeable)
 
 	fmt.Println("PRs to merge:")
 	for _, t := range mergeable {
-		fmt.Printf("  %s/%s#%d  %s\n", eng.GitHub().Cfg().Org, t.Info.Repo, t.Info.Number, t.Info.Title)
+		fmt.Printf("  %s/%s#%d  %s\n", cfg.Org, t.Info.Repo, t.Info.Number, t.Info.Title)
 	}
+	features := collectFeatureStateForPRs(ctx, eng, mergeable)
+	printOrderWarnings(housekeeping.PRMergeOrderWarnings(cfg, mergeable, allOpen, features))
 	if !c.Yes && !confirmCLI("Merge these PRs? [y/N] ") {
 		fmt.Println("aborted")
 		return nil
@@ -268,31 +272,51 @@ func (c mergeCmd) Run(ac appCtx, cli *CLI) error {
 	return nil
 }
 
-func (c mergeCmd) collectTargets(ctx context.Context, eng *housekeeping.Engine) ([]housekeeping.PRWithChecks, error) {
-	var targets []housekeeping.PRWithChecks
+func collectFeatureStateForPRs(ctx context.Context, eng *housekeeping.Engine, entries []housekeeping.PRWithChecks) []housekeeping.FeatureBranch {
+	prefix := eng.GitHub().Cfg().FeaturePrefix
+	seen := map[string]bool{}
+	var out []housekeeping.FeatureBranch
+	for _, e := range entries {
+		base := e.Info.BaseRef
+		if !strings.HasPrefix(base, prefix) || seen[base] {
+			continue
+		}
+		seen[base] = true
+		if fb, err := eng.FeatureBranchesForBranch(ctx, base); err == nil {
+			out = append(out, fb...)
+		}
+	}
+	return out
+}
+
+func (c mergeCmd) collectTargets(ctx context.Context, eng *housekeeping.Engine) (targets, allOpen []housekeeping.PRWithChecks, err error) {
 	if c.All {
 		entries, err := housekeeping.CollectUpdatePRs(ctx, eng, nil)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		targets = append(targets, entries...)
+		allOpen = entries
 	}
 	for _, ref := range c.PRs {
 		repo, number, err := housekeeping.ParsePRRef(ref)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		info, err := eng.GitHub().PRByNumber(ctx, repo, number)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		summary, err := eng.GitHub().CheckSummaryFor(ctx, repo, info.HeadSHA, info.BaseRef)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		targets = append(targets, housekeeping.PRWithChecks{Info: *info, Checks: summary})
 	}
-	return targets, nil
+	if !c.All && len(targets) > 0 {
+		allOpen, _ = housekeeping.CollectUpdatePRs(ctx, eng, nil)
+	}
+	return targets, allOpen, nil
 }
 
 func (c mergeCmd) filterMergeable(org string, targets []housekeeping.PRWithChecks) []housekeeping.PRWithChecks {
@@ -361,7 +385,11 @@ func (c syncCmd) Run(ac appCtx, cli *CLI) error {
 	}
 
 	req := housekeeping.SyncRequest{Branch: c.Branch, GoTarget: c.GoTarget, MetaTarget: c.MetaTarget, Combined: c.Combined}
-	plan, err := eng.PlanSync(ctx, req, nil)
+	report, err := eng.Report(ctx, c.Branch)
+	if err != nil {
+		return err
+	}
+	plan, err := eng.PlanSync(ctx, req, report)
 	if err != nil {
 		return err
 	}
@@ -373,6 +401,11 @@ func (c syncCmd) Run(ac appCtx, cli *CLI) error {
 
 	fmt.Printf("Sync plan for %s:\n", plan.Branch)
 	printSyncPlan(plan)
+
+	cfg := eng.GitHub().Cfg()
+	openPRs, _ := housekeeping.OpenUpdatePRsByBranch(ctx, eng, nil)
+	features, _ := eng.FeatureBranchesForBranch(ctx, plan.Branch)
+	printOrderWarnings(housekeeping.PinOrderWarnings(cfg, plan.Branch, plan.Items, report, openPRs[plan.Branch], features))
 
 	actionable := plan.Actionable()
 	if len(actionable) == 0 {

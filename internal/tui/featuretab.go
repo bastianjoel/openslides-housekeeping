@@ -38,6 +38,7 @@ type featRow struct {
 
 type featureTab struct {
 	deps      Deps
+	wf        workflowSnapshot
 	branches  []housekeeping.FeatureBranch
 	cursor    string
 	marked    map[string]bool
@@ -119,6 +120,8 @@ func (t *featureTab) FooterBindings() []key.Binding {
 		navKeys.Mark,
 		key.NewBinding(key.WithHelp("u", updateDesc)),
 		featureKeys.UpdateAll,
+		jumpKeys.Pins,
+		jumpKeys.Sync,
 		featureKeys.ToggleStale,
 		navKeys.Filter,
 		navKeys.CycleFilter,
@@ -151,6 +154,8 @@ func (t *featureTab) HelpSections() []helpSection {
 				navKeys.ClearMarks,
 				featureKeys.Update,
 				featureKeys.UpdateAll,
+				jumpKeys.Pins,
+				jumpKeys.Sync,
 				navKeys.OpenBrowser,
 				navKeys.Refresh,
 			},
@@ -201,6 +206,32 @@ func (t *featureTab) OnEnter() tea.Cmd {
 		return t.loadFeatureBranchesCmd()
 	}
 	return nil
+}
+
+// FilterBranch locks the filter to branch (or clears it when empty) and
+// reveals stale entries if every match for that branch is stale.
+func (t *featureTab) FilterBranch(branch string) {
+	branch = strings.TrimSpace(branch)
+	if branch == "" {
+		t.filter.Clear()
+		t.ensureValidCursor()
+		return
+	}
+	t.filter.SetQuery(branch)
+	hasActive, hasStale := false, false
+	for _, b := range t.branches {
+		if b.Name == branch || strings.Contains(strings.ToLower(b.Name), strings.ToLower(branch)) {
+			if t.isStale(b) {
+				hasStale = true
+			} else {
+				hasActive = true
+			}
+		}
+	}
+	if !hasActive && hasStale {
+		t.showStale = true
+	}
+	t.ensureValidCursor()
 }
 
 func (t *featureTab) loadFeatureBranchesCmd() tea.Cmd {
@@ -363,6 +394,7 @@ func (t *featureTab) behindBranches() []housekeeping.FeatureBranch {
 			out = append(out, r.fb)
 		}
 	}
+	housekeeping.SortFeatureBranches(t.deps.Cfg, out)
 	return out
 }
 
@@ -373,6 +405,7 @@ func (t *featureTab) markedBranches() []housekeeping.FeatureBranch {
 			out = append(out, r.fb)
 		}
 	}
+	housekeeping.SortFeatureBranches(t.deps.Cfg, out)
 	return out
 }
 
@@ -431,15 +464,16 @@ func (t *featureTab) handleDoneMsg(msg featDoneMsg) tea.Cmd {
 			ok++
 		}
 	}
-	var reloadCmd tea.Cmd
+	var cmds []tea.Cmd
+	cmds = append(cmds, setStatusCmd(fmt.Sprintf("feature update done: %d/%d pushed", ok, len(msg.results)), ok != len(msg.results)))
+	if ok > 0 {
+		cmds = append(cmds, dataMutatedCmd(true, true, false))
+	}
 	if t.deps.Eng != nil {
 		t.loading = true
-		reloadCmd = t.loadFeatureBranchesCmd()
+		cmds = append(cmds, t.loadFeatureBranchesCmd())
 	}
-	return tea.Batch(
-		setStatusCmd(fmt.Sprintf("feature update done: %d/%d pushed", ok, len(msg.results)), ok != len(msg.results)),
-		reloadCmd,
-	)
+	return tea.Batch(cmds...)
 }
 
 func (t *featureTab) confirmFeaturePushCmd(msg featPushConfirmMsg) tea.Cmd {
@@ -518,10 +552,26 @@ func (t *featureTab) handleActionKey(msg tea.KeyPressMsg, verbose bool) tea.Cmd 
 		{navKeys.Refresh, t.refreshCmd},
 		{featureKeys.Update, func() tea.Cmd { return t.requestUpdate(t.updateTargets(), verbose) }},
 		{featureKeys.UpdateAll, func() tea.Cmd { return t.requestUpdate(t.behindBranches(), verbose) }},
+		{jumpKeys.Pins, t.jumpToPinsCmd},
+		{jumpKeys.Sync, t.jumpToSyncCmd},
 		{featureKeys.ToggleStale, t.toggleStaleBranches},
 		{navKeys.OpenBrowser, t.openLatestPR},
 	})
 	return cmd
+}
+
+func (t *featureTab) jumpToPinsCmd() tea.Cmd {
+	if sel := t.selectedFB(); sel.Name != "" {
+		return openInPinsCmd(sel.Name)
+	}
+	return openInPinsCmd("")
+}
+
+func (t *featureTab) jumpToSyncCmd() tea.Cmd {
+	if sel := t.selectedFB(); sel.Name != "" {
+		return openInSyncCmd(sel.Name)
+	}
+	return nil
 }
 
 func (t *featureTab) clearMarksCmd() tea.Cmd {
@@ -597,6 +647,13 @@ func (t *featureTab) requestUpdate(branches []housekeeping.FeatureBranch, verbos
 		body = strings.Join(lines[1:], "\n") + "\n\n" + body
 	}
 
+	upstream := housekeeping.UpstreamBehindForUpdate(t.deps.Cfg, branches, t.branches)
+	if len(upstream) > 0 {
+		warn := fmt.Sprintf("Upstream repo%s on the same branch still behind main (%s) — recommended order is meta → go → services → OpenSlides.",
+			plural(len(upstream)), housekeeping.FormatBehindRepos(upstream, 3))
+		body = appendOrderWarnings(body, []string{warn})
+	}
+
 	t.running = true
 	t.runningWhat = names[0]
 	if len(names) > 1 {
@@ -606,7 +663,7 @@ func (t *featureTab) requestUpdate(branches []housekeeping.FeatureBranch, verbos
 		Title:        title,
 		Body:         body,
 		ConfirmLabel: "Start Update",
-		Destructive:  false,
+		Destructive:  len(upstream) > 0,
 		OnConfirm:    func() tea.Msg { return t.startUpdate(branches, verbose) },
 		OnCancel:     func() tea.Msg { return featActionCancelledMsg{} },
 	})
@@ -719,6 +776,11 @@ func (t *featureTab) View(th Theme, width, height int) string {
 	if flt := t.filter.View(th, width); flt != "" {
 		top = append(top, flt)
 	}
+	if height >= 12 {
+		if guide := t.renderGuidanceBanner(th, width); guide != "" {
+			top = append(top, guide)
+		}
+	}
 
 	lowerH := 0
 	if (len(t.results) > 0 || len(t.logs) > 0) && height >= 12 {
@@ -746,6 +808,37 @@ func (t *featureTab) emptyPlaceholder(th Theme, width, height int) (string, bool
 	default:
 		return "", false
 	}
+}
+
+func (t *featureTab) renderGuidanceBanner(th Theme, width int) string {
+	sel := t.selectedFB()
+	if sel.Name != "" {
+		if len(housekeeping.FeatureBehindForBranch(t.deps.Cfg, sel.Name, t.branches)) == 0 {
+			if r := t.wf.Reports[sel.Name]; r != nil && !r.OK() {
+				return renderGuidanceLine(th, housekeeping.HintCreatePRs,
+					sel.Name+" is up to date with main — press P for Pins or S for Sync", width)
+			}
+			for _, pr := range t.wf.PRs {
+				if pr.Info.BaseRef == sel.Name {
+					return renderGuidanceLine(th, housekeeping.HintMergePRs,
+						sel.Name+" is up to date with main — open update PRs waiting in PRs (1) / Pins (P)", width)
+				}
+			}
+		}
+		if !sel.UpToDate() {
+			if up := housekeeping.UpstreamBehindForUpdate(t.deps.Cfg, []housekeeping.FeatureBranch{sel}, t.branches); len(up) > 0 {
+				return renderGuidanceLine(th, housekeeping.HintUpdateFeature,
+					fmt.Sprintf("Order: update %s on %s before %s", housekeeping.FormatBehindRepos(up, 2), sel.Name, sel.Repo), width)
+			}
+		}
+	}
+	for _, b := range t.branches {
+		if !b.UpToDate() && !t.isStale(b) {
+			return renderGuidanceLine(th, housekeeping.HintNone,
+				"Order: 1. merge main (meta → go → services → OpenSlides)  2. pin in Pins (P) / Sync (S)", width)
+		}
+	}
+	return ""
 }
 
 func (t *featureTab) renderSummaryStrip(th Theme, width int) string {
@@ -859,6 +952,10 @@ func (t *featureTab) renderFeatureRow(th Theme, fb housekeeping.FeatureBranch, i
 	}
 	if resTag := resultBadge(th, latest, fb.Key()); resTag != "" {
 		cells = append(cells, resTag)
+	} else if width >= 110 && !fb.UpToDate() {
+		if up := housekeeping.UpstreamBehindForUpdate(t.deps.Cfg, []housekeeping.FeatureBranch{fb}, t.branches); len(up) > 0 {
+			cells = append(cells, th.Dim.Render("after "+up[0].Repo))
+		}
 	}
 	line := " " + row(cells...)
 	if isSel {

@@ -9,7 +9,47 @@ import (
 	"charm.land/lipgloss/v2"
 
 	"github.com/OpenSlides/openslides-housekeeping/internal/ghserv"
+	"github.com/OpenSlides/openslides-housekeeping/internal/housekeeping"
 )
+
+// workflowSnapshot carries a read-only cross-tab view of feature branch state,
+// pin alignment reports, and open update PRs so each tab can surface ordering
+// guidance without tight coupling.
+type workflowSnapshot struct {
+	Features       []housekeeping.FeatureBranch
+	FeaturesLoaded bool
+	Reports        map[string]*housekeeping.BranchReport
+	PRs            []housekeeping.PRWithChecks
+	PRsLoaded      bool
+}
+
+// appendOrderWarnings appends non-blocking ordering warning bullets to a
+// confirmation dialog body.
+func appendOrderWarnings(body string, warnings []string) string {
+	if len(warnings) == 0 {
+		return body
+	}
+	block := strings.Join(bulletLines("⚠ Order warning:", warnings, 6), "\n")
+	if strings.TrimSpace(body) == "" {
+		return block
+	}
+	return body + "\n\n" + block
+}
+
+// renderGuidanceLine renders a single width-clamped workflow hint line.
+func renderGuidanceLine(th Theme, kind housekeeping.WorkflowHintKind, text string, width int) string {
+	if strings.TrimSpace(text) == "" {
+		return ""
+	}
+	switch kind {
+	case housekeeping.HintUpdateFeature, housekeeping.HintGoMetaFirst:
+		return clampLine(" "+th.Warn.Render("⚠ "+text), width)
+	case housekeeping.HintMergePRs, housekeeping.HintCreatePRs:
+		return clampLine(" "+th.Accent.Render("→ "+text), width)
+	default:
+		return clampLine(" "+th.Dim.Render(text), width)
+	}
+}
 
 // bulletLines builds a confirmation prompt body: the header line, then one
 // "  • item" line per item. Lists longer than max cap at max bullets plus

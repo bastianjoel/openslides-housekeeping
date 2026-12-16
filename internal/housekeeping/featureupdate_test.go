@@ -110,10 +110,10 @@ func TestFeatureBranchesScansSubmoduleRepos(t *testing.T) {
 		t.Fatalf("FeatureBranches: %v", err)
 	}
 	want := []FeatureBranch{
-		{Repo: "openslides-client", Name: "feature/sso-mapping", Head: featBranchSH, Behind: 5},
 		{Repo: "openslides-go", Name: "feature/sso-mapping", Head: featBranchSH, Behind: 5},
-		{Repo: "OpenSlides", Name: "feature/vote", Head: featBranchSH, Ahead: 1, Behind: 2},
+		{Repo: "openslides-client", Name: "feature/sso-mapping", Head: featBranchSH, Behind: 5},
 		{Repo: "openslides-client", Name: "feature/vote", Head: featBranchSH, Ahead: 1, Behind: 2},
+		{Repo: "OpenSlides", Name: "feature/vote", Head: featBranchSH, Ahead: 1, Behind: 2},
 	}
 	if len(branches) != len(want) {
 		t.Fatalf("got %d branches, want %d: %+v", len(branches), len(want), branches)

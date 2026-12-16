@@ -205,6 +205,49 @@ func TestOpenInSyncCrossTabHandoff(t *testing.T) {
 	if got := st.inputs[0].Value(); got != "feature/vote" {
 		t.Errorf("Sync branch input = %q, want feature/vote", got)
 	}
+	// OpenInPins switches to Pins, selects the branch, and reveals stale if needed.
+	u2, _ := m.Update(openInPinsMsg{branch: "feature/vote"})
+	m = u2.(Model)
+	if m.active != 1 {
+		t.Fatalf("active tab = %d, want 1 (Pins)", m.active)
+	}
+	at := m.tabs[1].(*alignTab)
+	if at.cursor != "feature/vote" || !at.detail {
+		t.Errorf("Pins state = cursor:%q detail:%v, want feature/vote + detail", at.cursor, at.detail)
+	}
+
+	// OpenInFeatures switches to Features and locks filter to the branch.
+	u3, _ := m.Update(openInFeaturesMsg{branch: "feature/vote"})
+	m = u3.(Model)
+	if m.active != 3 {
+		t.Fatalf("active tab = %d, want 3 (Features)", m.active)
+	}
+	ft := m.tabs[3].(*featureTab)
+	if got := ft.filter.Query(); got != "feature/vote" {
+		t.Errorf("Features filter query = %q, want feature/vote", got)
+	}
+}
+
+func TestWorkflowSnapshotSyncsAcrossTabs(t *testing.T) {
+	m := newRootModel(testDeps(t))
+	_, _ = m.Update(featBranchesMsg{
+		branches: []housekeeping.FeatureBranch{
+			{Repo: "openslides-go", Name: "feature/vote", Behind: 3},
+		},
+	})
+	// Broadcast happens on non-input async messages; verify snapshot reached PRs & Pins.
+	pt := m.tabs[0].(*prsTab)
+	at := m.tabs[1].(*alignTab)
+	st := m.tabs[2].(*syncTab)
+	if !pt.wf.FeaturesLoaded || len(pt.wf.Features) != 1 {
+		t.Errorf("PRs workflow snapshot not synced: %+v", pt.wf)
+	}
+	if !at.wf.FeaturesLoaded || len(at.wf.Features) != 1 {
+		t.Errorf("Pins workflow snapshot not synced: %+v", at.wf)
+	}
+	if !st.wf.FeaturesLoaded || len(st.wf.Features) != 1 {
+		t.Errorf("Sync workflow snapshot not synced: %+v", st.wf)
+	}
 }
 
 func TestLayoutDimensionsAcrossBreakpoints(t *testing.T) {

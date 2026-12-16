@@ -127,6 +127,7 @@ func (e *Engine) PlanSync(ctx context.Context, req SyncRequest, report *BranchRe
 	forEachBounded(plan.Items, 6, func(i int, _ SyncItem) {
 		e.fillSkipAndUpdate(ctx, &plan.Items[i])
 	})
+	SortSyncItems(e.cfg, plan.Items)
 	return plan, nil
 }
 

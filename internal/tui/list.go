@@ -101,6 +101,13 @@ func (f *filterBar) Clear() {
 	f.input.Blur()
 }
 
+// SetQuery applies a locked filter query programmatically (e.g. cross-tab jump).
+func (f *filterBar) SetQuery(q string) {
+	f.active = false
+	f.input.SetValue(strings.TrimSpace(q))
+	f.input.Blur()
+}
+
 // Matches reports whether all fields together match the current query
 // (case-insensitive substring match). An empty query matches everything.
 func (f *filterBar) Matches(fields ...string) bool {

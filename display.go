@@ -62,6 +62,16 @@ func printSyncPlan(plan *housekeeping.SyncPlan) {
 	fmt.Printf("  %d item(s) actionable, %d skipped\n", len(actionable), len(plan.Items)-len(actionable))
 }
 
+func printOrderWarnings(warnings []string) {
+	if len(warnings) == 0 {
+		return
+	}
+	fmt.Println("\nOrder warnings:")
+	for _, w := range warnings {
+		fmt.Printf("  ! %s\n", w)
+	}
+}
+
 func truncate(s string, width int) string {
 	if width <= 1 {
 		return s

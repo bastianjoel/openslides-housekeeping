@@ -119,4 +119,43 @@ func TestSyncPromptListsReposAndDryRunSafety(t *testing.T) {
 	if strings.Contains(cmSingle.req.Body, "•") {
 		t.Errorf("single item got bullet list: %q", cmSingle.req.Body)
 	}
+	_, _ = tab.Update(cmSingle.req.OnCancel(), false)
+}
+
+func TestSyncOrderGuidanceAndCrossTabJumps(t *testing.T) {
+	th := NewTheme(true)
+	tab := newSyncTab(testDeps(t))
+	tab.inputs[0].SetValue("feature/vote")
+	tab.wf = workflowSnapshot{
+		Features: []housekeeping.FeatureBranch{
+			{Repo: "openslides-go", Name: "feature/vote", Behind: 2},
+		},
+		FeaturesLoaded: true,
+	}
+
+	prePlan := tab.View(th, 130, 20)
+	if !strings.Contains(prePlan, "Behind main in Features") || !strings.Contains(prePlan, "compute a sync plan") {
+		t.Errorf("pre-plan output missing guidance or empty state:\n%s", prePlan)
+	}
+
+	tab.plan = &housekeeping.SyncPlan{
+		Branch: "feature/vote",
+		Items: []housekeeping.SyncItem{
+			{Repo: "openslides-autoupdate-service", Kind: housekeeping.PinGo, Action: housekeeping.ActionCreatePR},
+		},
+	}
+	cm := evalCmd(t, tab.requestExecute(false)).(confirmRequestMsg)
+	if !strings.Contains(cm.req.Body, "Order warning:") || !strings.Contains(cm.req.Body, "behind main") {
+		t.Errorf("live sync execute confirm missing order warning:\n%s", cm.req.Body)
+	}
+	_, _ = tab.Update(cm.req.OnCancel(), false)
+
+	_, fCmd := tab.Update(keyRune('F'), false)
+	if fm, ok := evalCmd(t, fCmd).(openInFeaturesMsg); !ok || fm.branch != "feature/vote" {
+		t.Fatalf("F did not emit openInFeaturesMsg(feature/vote): %+v", fm)
+	}
+	_, pCmd := tab.Update(keyRune('P'), false)
+	if pm, ok := evalCmd(t, pCmd).(openInPinsMsg); !ok || pm.branch != "feature/vote" {
+		t.Fatalf("P did not emit openInPinsMsg(feature/vote): %+v", pm)
+	}
 }

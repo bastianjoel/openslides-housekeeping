@@ -18,6 +18,7 @@ const syncSplitBreakpoint = 120
 
 type syncTab struct {
 	deps Deps
+	wf   workflowSnapshot
 
 	inputs   [3]textinput.Model // 0: branch, 1: go target, 2: meta target
 	focus    int                // 0..2 inputs, 3: dryRun toggle, 4: combined toggle
@@ -25,9 +26,11 @@ type syncTab struct {
 	dryRun   bool
 	combined bool
 
-	planLoading bool
-	plan        *housekeeping.SyncPlan
-	planErr     string
+	planLoading      bool
+	plan             *housekeeping.SyncPlan
+	planReport       *housekeeping.BranchReport
+	onDemandFeatures []housekeeping.FeatureBranch
+	planErr          string
 
 	running bool
 	logs    []string
@@ -58,8 +61,10 @@ func newSyncTab(deps Deps) *syncTab {
 
 type (
 	syncPlanMsg struct {
-		plan *housekeeping.SyncPlan
-		err  error
+		plan     *housekeeping.SyncPlan
+		report   *housekeeping.BranchReport
+		features []housekeeping.FeatureBranch
+		err      error
 	}
 	syncLogMsg  string
 	syncDoneMsg struct {
@@ -96,6 +101,8 @@ func (t *syncTab) FooterBindings() []key.Binding {
 		syncKeys.Execute,
 		key.NewBinding(key.WithHelp("d", "dry-run("+onOff(t.dryRun)+")")),
 		key.NewBinding(key.WithHelp("c", "combined("+onOff(t.combined)+")")),
+		jumpKeys.Pins,
+		jumpKeys.Features,
 		globalKeys.ToggleLog,
 	}
 }
@@ -118,6 +125,8 @@ func (t *syncTab) HelpSections() []helpSection {
 				syncKeys.Execute,
 				syncKeys.DryRun,
 				syncKeys.Combined,
+				jumpKeys.Pins,
+				jumpKeys.Features,
 				navKeys.PageDown,
 			},
 		},
@@ -149,6 +158,8 @@ func (t *syncTab) SetBranch(branch string) {
 	if t.inputs[0].Value() != branch {
 		t.inputs[0].SetValue(branch)
 		t.plan = nil
+		t.planReport = nil
+		t.onDemandFeatures = nil
 		t.planErr = ""
 		t.results = nil
 		t.logs = nil
@@ -214,10 +225,15 @@ func (t *syncTab) handlePlanMsg(msg syncPlanMsg) tea.Cmd {
 	t.planLoading = false
 	if msg.err != nil {
 		t.plan = nil
+		t.planReport = nil
 		t.planErr = msg.err.Error()
 		return setStatusCmd("plan failed: "+msg.err.Error(), true)
 	}
 	t.plan = msg.plan
+	t.planReport = msg.report
+	if msg.features != nil {
+		t.onDemandFeatures = msg.features
+	}
 	t.planErr = ""
 	t.results = nil
 	t.logs = nil
@@ -240,7 +256,7 @@ func (t *syncTab) handleDoneMsg(msg syncDoneMsg) tea.Cmd {
 	}
 	var mutateCmd tea.Cmd
 	if !t.dryRun && ok > 0 {
-		mutateCmd = dataMutatedCmd(true, true)
+		mutateCmd = dataMutatedCmd(true, true, false)
 	}
 	return tea.Batch(
 		setStatusCmd(fmt.Sprintf("sync done: %d/%d ok", ok, len(msg.results)), ok != len(msg.results)),
@@ -276,6 +292,8 @@ func (t *syncTab) handleKey(msg tea.KeyPressMsg, verbose bool) (Tab, tea.Cmd) {
 		{syncKeys.Combined, t.toggleCombined},
 		{syncKeys.Plan, t.startPlanCmd},
 		{syncKeys.Execute, func() tea.Cmd { return t.requestExecute(verbose) }},
+		{jumpKeys.Pins, t.jumpToPinsCmd},
+		{jumpKeys.Features, t.jumpToFeaturesCmd},
 	}); handled {
 		return t, cmd
 	}
@@ -319,6 +337,66 @@ func (t *syncTab) toggleCombined() tea.Cmd {
 	return setStatusCmd("combined go+meta PRs "+onOff(t.combined), false)
 }
 
+func (t *syncTab) jumpToPinsCmd() tea.Cmd {
+	return openInPinsCmd(strings.TrimSpace(t.inputs[0].Value()))
+}
+
+func (t *syncTab) jumpToFeaturesCmd() tea.Cmd {
+	b := strings.TrimSpace(t.inputs[0].Value())
+	if b != "" && !strings.HasPrefix(b, t.deps.Cfg.FeaturePrefix) {
+		b = ""
+	}
+	return openInFeaturesCmd(b)
+}
+
+func (t *syncTab) effectiveFeatures() []housekeeping.FeatureBranch {
+	if t.wf.FeaturesLoaded {
+		return t.wf.Features
+	}
+	return t.onDemandFeatures
+}
+
+func (t *syncTab) branchOpenUpdatePRs(branch string) []housekeeping.OpenUpdatePR {
+	if branch == "" || len(t.wf.PRs) == 0 {
+		return nil
+	}
+	var out []housekeeping.OpenUpdatePR
+	for _, pr := range t.wf.PRs {
+		if pr.Info.BaseRef != branch {
+			continue
+		}
+		out = append(out, housekeeping.OpenUpdatePR{
+			Repo:      pr.Info.Repo,
+			Number:    pr.Info.Number,
+			Kind:      housekeeping.PRPinKind(pr.Info.HeadRef, pr.Info.Title),
+			URL:       pr.Info.URL,
+			HeadOwner: pr.Info.HeadOwner,
+			HeadSHA:   pr.Info.HeadSHA,
+			Checks:    pr.Checks,
+		})
+	}
+	return out
+}
+
+func (t *syncTab) orderWarnings() []string {
+	branch := strings.TrimSpace(t.inputs[0].Value())
+	if t.plan != nil && t.plan.Branch != "" {
+		branch = t.plan.Branch
+	}
+	if branch == "" {
+		return nil
+	}
+	report := t.planReport
+	if report == nil {
+		report = t.wf.Reports[branch]
+	}
+	var items []housekeeping.SyncItem
+	if t.plan != nil {
+		items = t.plan.Items
+	}
+	return housekeeping.PinOrderWarnings(t.deps.Cfg, branch, items, report, t.branchOpenUpdatePRs(branch), t.effectiveFeatures())
+}
+
 func (t *syncTab) startPlanCmd() tea.Cmd {
 	if t.planLoading || t.running {
 		return nil
@@ -328,12 +406,22 @@ func (t *syncTab) startPlanCmd() tea.Cmd {
 	eng := t.deps.Eng
 	ctx := t.deps.ctx()
 	send := t.deps.Send
+	checkFeatures := !t.wf.FeaturesLoaded && strings.HasPrefix(req.Branch, t.deps.Cfg.FeaturePrefix)
 	label := "plan " + req.Branch
 	cmd := func() tea.Msg {
 		if send != nil {
 			send(logActionMsg{label: label})
 		}
-		plan, err := eng.PlanSync(ghserv.FreshCtx(ctx), req, nil)
+		fresh := ghserv.FreshCtx(ctx)
+		report, err := eng.Report(fresh, req.Branch)
+		var plan *housekeeping.SyncPlan
+		if err == nil {
+			plan, err = eng.PlanSync(fresh, req, report)
+		}
+		var features []housekeeping.FeatureBranch
+		if err == nil && checkFeatures {
+			features, _ = eng.FeatureBranchesForBranch(fresh, req.Branch)
+		}
 		note := ""
 		if err != nil {
 			note = err.Error()
@@ -341,7 +429,7 @@ func (t *syncTab) startPlanCmd() tea.Cmd {
 		if send != nil {
 			send(logActionMsg{label: label, done: true, ok: err == nil, note: note})
 		}
-		return syncPlanMsg{plan: plan, err: err}
+		return syncPlanMsg{plan: plan, report: report, features: features, err: err}
 	}
 	return tea.Batch(setStatusCmd("planning "+req.Branch+"…", false), cmd)
 }
@@ -386,6 +474,9 @@ func (t *syncTab) requestExecute(verbose bool) tea.Cmd {
 	}
 	req := t.request()
 	title, body, confirmLabel := buildSyncConfirmPrompt(req.Branch, t.dryRun, len(t.plan.Items), actionables)
+	if !t.dryRun {
+		body = appendOrderWarnings(body, t.orderWarnings())
+	}
 	t.running = true
 	return requestConfirmCmd(confirmRequest{
 		Title:        title,
@@ -547,12 +638,38 @@ func (t *syncTab) renderForm(th Theme, width, maxHeight int) string {
 }
 
 func (t *syncTab) renderOutputPane(th Theme, width, height int) string {
-	lines := t.renderPlanLines(th, width)
-	lines = t.appendExecutionOutput(lines, th, width)
+	var guidance string
+	if t.plan != nil {
+		var glines []string
+		for _, w := range t.orderWarnings() {
+			if gl := renderGuidanceLine(th, housekeeping.HintUpdateFeature, w, width); gl != "" {
+				glines = append(glines, gl)
+			}
+		}
+		guidance = strings.Join(glines, "\n")
+	} else if branch := strings.TrimSpace(t.inputs[0].Value()); branch != "" {
+		hint := housekeeping.BranchWorkflowHint(t.deps.Cfg, branch, t.wf.Reports[branch], t.branchOpenUpdatePRs(branch), t.effectiveFeatures())
+		if hint.Kind == housekeeping.HintUpdateFeature || hint.Kind == housekeeping.HintGoMetaFirst {
+			guidance = renderGuidanceLine(th, hint.Kind, hint.Text, width)
+		}
+	}
 
-	if len(lines) == 0 {
+	planLines := t.renderPlanLines(th, width)
+	planLines = t.appendExecutionOutput(planLines, th, width)
+
+	if len(planLines) == 0 {
+		if guidance != "" && height >= 4 {
+			body := emptyState(th, width, max(1, height-2), th.Dim.Render("⇄"), "Enter a branch and press p to compute a sync plan", "or jump from Pins with S")
+			return fitLines(guidance+"\n\n"+body, height)
+		}
 		return emptyState(th, width, height, th.Dim.Render("⇄"), "Enter a branch and press p to compute a sync plan", "or jump from Pins with S")
 	}
+
+	var lines []string
+	if guidance != "" {
+		lines = append(lines, strings.Split(guidance, "\n")...)
+	}
+	lines = append(lines, planLines...)
 
 	t.vp.SetWidth(width)
 	t.vp.SetHeight(height)

@@ -39,6 +39,7 @@ const pinsSplitBreakpoint = 84
 
 type alignTab struct {
 	deps       Deps
+	wf         workflowSnapshot
 	branches   []string
 	reports    map[string]*housekeeping.BranchReport
 	checking   map[string]bool
@@ -121,6 +122,7 @@ type (
 		repo   string
 		kind   housekeeping.PinKind
 		items  []housekeeping.SyncItem
+		report *housekeeping.BranchReport
 		marked int
 		err    error
 	}
@@ -186,6 +188,7 @@ func (t *alignTab) FooterBindings() []key.Binding {
 			key.NewBinding(key.WithHelp("P", branchPRDesc)),
 			navKeys.OpenBrowser,
 			pinsKeys.OpenSync,
+			jumpKeys.Features,
 			pinsKeys.CheckBranch,
 		}
 		if len(t.marked) > 0 {
@@ -198,6 +201,7 @@ func (t *alignTab) FooterBindings() []key.Binding {
 		pinsKeys.FocusDetail,
 		pinsKeys.PlanBranch,
 		pinsKeys.OpenSync,
+		jumpKeys.Features,
 		pinsKeys.CheckBranch,
 		pinsKeys.CheckAll,
 		navKeys.Filter,
@@ -231,6 +235,7 @@ func (t *alignTab) HelpSections() []helpSection {
 				pinsKeys.PlanBranch,
 				navKeys.OpenBrowser,
 				pinsKeys.OpenSync,
+				jumpKeys.Features,
 				pinsKeys.CheckBranch,
 				pinsKeys.CheckAll,
 				navKeys.Refresh,
@@ -331,6 +336,28 @@ func (t *alignTab) SelectedBranch() string {
 		}
 	}
 	return ""
+}
+
+// SelectBranch selects branch in Pins (revealing stale if needed) and
+// triggers a check when no report has been loaded yet.
+func (t *alignTab) SelectBranch(branch string) tea.Cmd {
+	branch = strings.TrimSpace(branch)
+	if branch == "" {
+		return nil
+	}
+	t.cursor = branch
+	if t.isStale(branch) {
+		t.showStale = true
+	}
+	t.detail = true
+	t.pinCursor = 0
+	if len(t.branches) > 0 {
+		t.ensureValidCursor()
+	}
+	if t.cursor == branch && t.reports[branch] == nil && !t.checking[branch] {
+		return t.checkBranchCmd(branch)
+	}
+	return nil
 }
 
 func (t *alignTab) loadBranchesCmd() tea.Cmd {
@@ -523,6 +550,8 @@ func (t *alignTab) handleBranchesMsg(msg alignBranchesMsg) tea.Cmd {
 	t.branches = msg.branches
 	if t.cursor == "" && len(t.branches) > 0 {
 		t.cursor = t.branches[0]
+	} else {
+		t.ensureValidCursor()
 	}
 	return tea.Batch(t.checkAllCmd(true), t.fetchLastCommitsCmd(), t.fetchOpenPRsCmd())
 }
@@ -571,7 +600,14 @@ func (t *alignTab) handleSyncItemMsg(msg syncItemMsg, verbose bool) tea.Cmd {
 	if len(names) == 0 {
 		return setStatusCmd(msg.branch+": every repo is already up to date", false)
 	}
-	return t.runPlan(msg.branch, names, msg.marked, &housekeeping.SyncPlan{Branch: msg.branch, Items: items}, verbose)
+	report := msg.report
+	if report != nil {
+		t.reports[msg.branch] = report
+	} else {
+		report = t.reports[msg.branch]
+	}
+	warnings := housekeeping.PinOrderWarnings(t.deps.Cfg, msg.branch, items, report, t.prs[msg.branch], t.wf.Features)
+	return t.runPlan(msg.branch, names, msg.marked, &housekeeping.SyncPlan{Branch: msg.branch, Items: items}, warnings, verbose)
 }
 
 func (t *alignTab) emptySyncPlanStatus(msg syncItemMsg) tea.Cmd {
@@ -607,7 +643,7 @@ func (t *alignTab) handleSyncRunDoneMsg(msg syncRunDoneMsg) tea.Cmd {
 	}
 	cmds := []tea.Cmd{setStatusCmd(fmt.Sprintf("%s: %s", msg.label, note), ok == 0)}
 	if ok > 0 {
-		cmds = append(cmds, dataMutatedCmd(true, false))
+		cmds = append(cmds, dataMutatedCmd(true, false, false))
 	}
 	cmds = append(cmds, t.checkBranchCmd(msg.branch), t.fetchOpenPRsCmd())
 	return tea.Batch(cmds...)
@@ -734,6 +770,9 @@ func (t *alignTab) handleActionKey(msg tea.KeyPressMsg) tea.Cmd {
 			}
 			return nil
 		}},
+		{jumpKeys.Features, func() tea.Cmd {
+			return openInFeaturesCmd(t.featureJumpTarget())
+		}},
 		{pinsKeys.PlanPin, t.triggerPlanPin},
 		{pinsKeys.PlanBranch, t.triggerPlanBranch},
 		{pinsKeys.CheckBranch, t.checkSelectedBranchCmd},
@@ -741,6 +780,14 @@ func (t *alignTab) handleActionKey(msg tea.KeyPressMsg) tea.Cmd {
 		{navKeys.Refresh, t.reloadBranchesCmd},
 	})
 	return cmd
+}
+
+func (t *alignTab) featureJumpTarget() string {
+	b := t.SelectedBranch()
+	if b != "" && strings.HasPrefix(b, t.deps.Cfg.FeaturePrefix) {
+		return b
+	}
+	return ""
 }
 
 func (t *alignTab) clearMarksCmd() tea.Cmd {
@@ -968,12 +1015,17 @@ func (t *alignTab) moveCursor(delta int) {
 	}
 }
 
+func (t *alignTab) orderedMetaPins(report *housekeeping.BranchReport) []housekeeping.Pin {
+	return housekeeping.SortPinsForDetail(t.deps.Cfg, report.MetaPins)
+}
+
 func (t *alignTab) selectedPins() []housekeeping.Pin {
 	report, ok := t.reports[t.SelectedBranch()]
 	if !ok {
 		return nil
 	}
-	return append(append([]housekeeping.Pin{}, report.GoPins...), report.MetaPins...)
+	metaPins := t.orderedMetaPins(report)
+	return append(metaPins, report.GoPins...)
 }
 
 func (t *alignTab) selectedPin() (housekeeping.Pin, bool) {
@@ -1039,23 +1091,28 @@ func (t *alignTab) requestSinglePR(pin housekeeping.Pin) tea.Cmd {
 		if send != nil {
 			send(logActionMsg{label: label})
 		}
-		plan, err := eng.PlanSync(ghserv.FreshCtx(ctx), housekeeping.SyncRequest{Branch: branch}, nil)
-		if err != nil {
-			if send != nil {
-				send(logActionMsg{label: label, done: true, note: err.Error()})
+		fresh := ghserv.FreshCtx(ctx)
+		report, err := eng.Report(fresh, branch)
+		if err == nil {
+			var plan *housekeeping.SyncPlan
+			plan, err = eng.PlanSync(fresh, housekeeping.SyncRequest{Branch: branch}, report)
+			if err == nil {
+				if send != nil {
+					send(logActionMsg{label: label, done: true, ok: true})
+				}
+				for _, item := range plan.Items {
+					if item.Repo == pin.Service && item.Kind == pin.Kind {
+						return syncItemMsg{branch: branch, repo: pin.Service, kind: pin.Kind,
+							items: []housekeeping.SyncItem{item}, report: report}
+					}
+				}
+				return syncItemMsg{branch: branch, repo: pin.Service, kind: pin.Kind, report: report}
 			}
-			return syncItemMsg{branch: branch, repo: pin.Service, err: err}
 		}
 		if send != nil {
-			send(logActionMsg{label: label, done: true, ok: true})
+			send(logActionMsg{label: label, done: true, note: err.Error()})
 		}
-		for _, item := range plan.Items {
-			if item.Repo == pin.Service && item.Kind == pin.Kind {
-				return syncItemMsg{branch: branch, repo: pin.Service, kind: pin.Kind,
-					items: []housekeeping.SyncItem{item}}
-			}
-		}
-		return syncItemMsg{branch: branch, repo: pin.Service, kind: pin.Kind}
+		return syncItemMsg{branch: branch, repo: pin.Service, err: err}
 	}
 }
 
@@ -1078,22 +1135,28 @@ func (t *alignTab) requestBranchPlan(branch string) tea.Cmd {
 		if send != nil {
 			send(logActionMsg{label: label})
 		}
-		plan, err := eng.PlanSync(ghserv.FreshCtx(ctx), housekeeping.SyncRequest{Branch: branch}, nil)
-		if err != nil {
-			if send != nil {
-				send(logActionMsg{label: label, done: true, note: err.Error()})
+		fresh := ghserv.FreshCtx(ctx)
+		report, err := eng.Report(fresh, branch)
+		if err == nil {
+			var plan *housekeeping.SyncPlan
+			plan, err = eng.PlanSync(fresh, housekeeping.SyncRequest{Branch: branch}, report)
+			if err == nil {
+				if send != nil {
+					send(logActionMsg{label: label, done: true, ok: true})
+				}
+				return syncItemMsg{
+					branch: branch,
+					repo:   branch,
+					items:  filterPlanItems(plan.Actionable(), branch, marks),
+					report: report,
+					marked: markedCount,
+				}
 			}
-			return syncItemMsg{branch: branch, err: err}
 		}
 		if send != nil {
-			send(logActionMsg{label: label, done: true, ok: true})
+			send(logActionMsg{label: label, done: true, note: err.Error()})
 		}
-		return syncItemMsg{
-			branch: branch,
-			repo:   branch,
-			items:  filterPlanItems(plan.Actionable(), branch, marks),
-			marked: markedCount,
-		}
+		return syncItemMsg{branch: branch, err: err}
 	}
 }
 
@@ -1110,15 +1173,16 @@ func filterPlanItems(items []housekeeping.SyncItem, branch string, marks map[str
 	return filtered
 }
 
-func (t *alignTab) runPlan(branch string, names []string, marked int, plan *housekeeping.SyncPlan, verbose bool) tea.Cmd {
+func (t *alignTab) runPlan(branch string, names []string, marked int, plan *housekeeping.SyncPlan, warnings []string, verbose bool) tea.Cmd {
 	title, body := planConfirmCopy(branch, names, plan.Items)
+	body = appendOrderWarnings(body, warnings)
 	label := strings.Join(names, ", ")
 	t.syncing = true
 	return requestConfirmCmd(confirmRequest{
 		Title:        title,
 		Body:         body,
 		ConfirmLabel: "Create PRs",
-		Destructive:  false,
+		Destructive:  len(warnings) > 0,
 		OnConfirm:    t.executeAlignPlanCmd(branch, label, marked, plan, verbose),
 		OnCancel:     func() tea.Msg { return alignActionCancelledMsg{} },
 	})
@@ -1299,7 +1363,13 @@ func (t *alignTab) renderBranchListRow(th Theme, r alignRow, isCursor bool, widt
 	if isCursor {
 		marker = th.Cursor.Render("▸ ")
 	}
-	line := " " + marker + glyph + " " + cell(r.branch, max(6, width-6))
+	behindTag := ""
+	nameBudget := max(6, width-6)
+	if len(housekeeping.FeatureBehindForBranch(t.deps.Cfg, r.branch, t.wf.Features)) > 0 {
+		behindTag = " " + th.Warn.Render("↓")
+		nameBudget = max(6, width-8)
+	}
+	line := " " + marker + glyph + " " + cell(r.branch, nameBudget) + behindTag
 	if isCursor && !t.detail {
 		return th.ActiveRow.Render(padRight(line, width))
 	}
@@ -1379,12 +1449,20 @@ func (t *alignTab) buildDetailLines(th Theme, branch string, report *housekeepin
 		sel = t.pinCursor
 	}
 
+	if hint := housekeeping.BranchWorkflowHint(t.deps.Cfg, branch, report, t.prs[branch], t.wf.Features); hint.Text != "" {
+		if line := renderGuidanceLine(th, hint.Kind, hint.Text, width); line != "" {
+			lines = append(lines, "", line)
+		}
+	}
+
+	metaPins := t.orderedMetaPins(report)
+	lines, selStart, selEnd = t.appendPinSection(lines, th, branch, "openslides-meta", "", "", report.TargetMeta, metaPins, report.MetaAligned, 0, sel, width, selStart, selEnd)
+
 	goRef, goRefLabel := report.GoBranchHead, "head"
 	if goRef == "" {
 		goRef, goRefLabel = report.GoGitlink, "gitlink"
 	}
-	lines, selStart, selEnd = t.appendPinSection(lines, th, branch, "openslides-go", goRef, goRefLabel, report.TargetGo, report.GoPins, report.GoAligned, 0, sel, width, selStart, selEnd)
-	lines, selStart, selEnd = t.appendPinSection(lines, th, branch, "openslides-meta", "", "", report.TargetMeta, report.MetaPins, report.MetaAligned, len(report.GoPins), sel, width, selStart, selEnd)
+	lines, selStart, selEnd = t.appendPinSection(lines, th, branch, "openslides-go", goRef, goRefLabel, report.TargetGo, report.GoPins, report.GoAligned, len(metaPins), sel, width, selStart, selEnd)
 
 	if len(report.Issues) > 0 {
 		lines = appendWrappedSection(lines, th.Err.Bold(true).Render(" Issues:"), th.Err, report.Issues, width)

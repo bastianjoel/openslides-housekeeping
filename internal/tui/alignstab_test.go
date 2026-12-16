@@ -214,4 +214,64 @@ func TestAlignPlanPromptBullets(t *testing.T) {
 	if !strings.Contains(cm2.req.Title, "feature/zitadel — openslides-client (meta)?") {
 		t.Errorf("single repo title changed shape: %q", cm2.req.Title)
 	}
+	_, _ = tab.Update(cm2.req.OnCancel(), false)
+}
+
+func TestAlignMetaSectionFirstAndOrderWarnings(t *testing.T) {
+	th := NewTheme(true)
+	tab := newAlignTab(testDeps(t))
+	tab.branches = []string{"feature/vote"}
+	tab.cursor = "feature/vote"
+	tab.detail = true
+	tab.reports["feature/vote"] = &housekeeping.BranchReport{
+		Branch:     "feature/vote",
+		TargetMeta: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		TargetGo:   "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+		MetaPins: []housekeeping.Pin{
+			{Service: "openslides-client", Kind: housekeeping.PinMeta, SHA: "111111111111"},
+			{Service: "openslides-go", Kind: housekeeping.PinMeta, SHA: "999999999999"},
+		},
+		GoPins: []housekeeping.Pin{
+			{Service: "openslides-autoupdate-service", Kind: housekeeping.PinGo, SHA: "222222222222"},
+		},
+	}
+	tab.wf = workflowSnapshot{
+		Features: []housekeeping.FeatureBranch{
+			{Repo: "openslides-go", Name: "feature/vote", Behind: 3},
+		},
+		FeaturesLoaded: true,
+	}
+
+	out := tab.View(th, 120, 24)
+	metaIdx := strings.Index(out, "openslides-meta")
+	goIdx := strings.Index(out, "openslides-go (1 pins)")
+	if metaIdx < 0 || goIdx < 0 || metaIdx > goIdx {
+		t.Errorf("expected openslides-meta section before openslides-go section:\n%s", out)
+	}
+	if !strings.Contains(out, "Behind main in Features") {
+		t.Errorf("missing behind-main guidance callout:\n%s", out)
+	}
+
+	// Planning a service go PR while feature is behind and openslides-go lags on meta warns and sets Destructive.
+	_, cmd := tab.Update(syncItemMsg{
+		branch: "feature/vote",
+		items: []housekeeping.SyncItem{
+			{Repo: "openslides-autoupdate-service", Kind: housekeeping.PinGo, Action: housekeeping.ActionCreatePR},
+		},
+	}, false)
+	cm := evalCmd(t, cmd).(confirmRequestMsg)
+	if !cm.req.Destructive {
+		t.Error("expected out-of-order Pins confirm to set Destructive=true")
+	}
+	if !strings.Contains(cm.req.Body, "Order warning:") || !strings.Contains(cm.req.Body, "behind main") {
+		t.Errorf("confirm body missing order warnings:\n%s", cm.req.Body)
+	}
+	_, _ = tab.Update(cm.req.OnCancel(), false)
+
+	// "F" jumps to Features filtered to feature/vote.
+	_, fCmd := tab.Update(keyRune('F'), false)
+	fm, ok := evalCmd(t, fCmd).(openInFeaturesMsg)
+	if !ok || fm.branch != "feature/vote" {
+		t.Fatalf("F did not emit openInFeaturesMsg(feature/vote): %+v", fm)
+	}
 }

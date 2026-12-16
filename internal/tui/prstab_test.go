@@ -36,11 +36,11 @@ func TestReplaceRepoEntries(t *testing.T) {
 	if len(got) != 2 {
 		t.Fatalf("got %d entries, want 2: %+v", len(got), got)
 	}
-	if got[0].Info.Repo != "openslides-client" || got[0].Info.Number != 5 {
-		t.Errorf("first entry = %s#%d, want openslides-client#5", got[0].Info.Repo, got[0].Info.Number)
+	if got[0].Info.Repo != "openslides-go" || got[0].Info.Number != 3 {
+		t.Errorf("first entry = %s#%d, want openslides-go#3 (dependency tier 1 before service)", got[0].Info.Repo, got[0].Info.Number)
 	}
-	if got[1].Info.Repo != "openslides-go" || got[1].Info.Number != 3 {
-		t.Errorf("second entry = %s#%d, want openslides-go#3", got[1].Info.Repo, got[1].Info.Number)
+	if got[1].Info.Repo != "openslides-client" || got[1].Info.Number != 5 {
+		t.Errorf("second entry = %s#%d, want openslides-client#5", got[1].Info.Repo, got[1].Info.Number)
 	}
 
 	got = replaceRepoEntries(old, "openslides-go", nil)
@@ -240,5 +240,54 @@ func TestPRSOverflowKeepsCursorVisible(t *testing.T) {
 	}
 	if n := lipgloss.Height(out); n > 10 {
 		t.Errorf("view is %d lines, want at most 10", n)
+	}
+}
+
+func TestPRSOrderWarningsAndGroupHints(t *testing.T) {
+	th := NewTheme(true)
+	tab := newPRsTab(testDeps(t))
+	tab.entries = []housekeeping.PRWithChecks{
+		{
+			Info:   ghserv.PRInfo{Repo: "openslides-go", Number: 10, BaseRef: "main", HeadRef: "dep/update-meta-main"},
+			Checks: &ghserv.CheckSummary{State: ghserv.CheckSuccess, Passed: 2},
+		},
+		{
+			Info:   ghserv.PRInfo{Repo: "openslides-autoupdate-service", Number: 20, BaseRef: "main", HeadRef: "dep/update-go-main"},
+			Checks: &ghserv.CheckSummary{State: ghserv.CheckSuccess, Passed: 2},
+		},
+		{
+			Info:   ghserv.PRInfo{Repo: "openslides-client", Number: 30, BaseRef: "feature/vote", HeadRef: "dep/update-meta-feature/vote"},
+			Checks: &ghserv.CheckSummary{State: ghserv.CheckSuccess, Passed: 2},
+		},
+	}
+	tab.wf = workflowSnapshot{
+		Features: []housekeeping.FeatureBranch{
+			{Repo: "openslides-client", Name: "feature/vote", Behind: 4},
+		},
+		FeaturesLoaded: true,
+	}
+
+	out := tab.View(th, 120, 18)
+	if !strings.Contains(out, "merge openslides-go meta first") {
+		t.Errorf("MAIN group header missing go-meta hint:\n%s", out)
+	}
+	if !strings.Contains(out, "behind main") {
+		t.Errorf("FEATURE/VOTE group header missing behind-main warning:\n%s", out)
+	}
+
+	// Selecting the service go PR and pressing m warns about openslides-go#10.
+	tab.cursor = 1
+	cm := evalCmd(t, tab.requestMerge()).(confirmRequestMsg)
+	if !strings.Contains(cm.req.Body, "Order warning:") || !strings.Contains(cm.req.Body, "openslides-go#10") {
+		t.Errorf("merge confirm missing order warning:\n%s", cm.req.Body)
+	}
+	_, _ = tab.Update(cm.req.OnCancel(), false)
+
+	// Jumping with F on feature/vote emits openInFeaturesMsg.
+	tab.cursor = 2
+	_, cmd := tab.Update(keyRune('F'), false)
+	fm, ok := evalCmd(t, cmd).(openInFeaturesMsg)
+	if !ok || fm.branch != "feature/vote" {
+		t.Fatalf("F did not emit openInFeaturesMsg(feature/vote): %+v", fm)
 	}
 }

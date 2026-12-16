@@ -70,11 +70,14 @@ type (
 		err error
 	}
 
-	openInSyncMsg struct{ branch string }
+	openInSyncMsg     struct{ branch string }
+	openInPinsMsg     struct{ branch string }
+	openInFeaturesMsg struct{ branch string }
 
 	dataMutatedMsg struct {
-		refreshPRs  bool
-		refreshPins bool
+		refreshPRs      bool
+		refreshPins     bool
+		refreshFeatures bool
 	}
 
 	askpassPromptMsg struct {
@@ -107,9 +110,21 @@ func openInSyncCmd(branch string) tea.Cmd {
 	}
 }
 
-func dataMutatedCmd(refreshPRs, refreshPins bool) tea.Cmd {
+func openInPinsCmd(branch string) tea.Cmd {
 	return func() tea.Msg {
-		return dataMutatedMsg{refreshPRs: refreshPRs, refreshPins: refreshPins}
+		return openInPinsMsg{branch: branch}
+	}
+}
+
+func openInFeaturesCmd(branch string) tea.Cmd {
+	return func() tea.Msg {
+		return openInFeaturesMsg{branch: branch}
+	}
+}
+
+func dataMutatedCmd(refreshPRs, refreshPins, refreshFeatures bool) tea.Cmd {
+	return func() tea.Msg {
+		return dataMutatedMsg{refreshPRs: refreshPRs, refreshPins: refreshPins, refreshFeatures: refreshFeatures}
 	}
 }
 
@@ -161,6 +176,15 @@ func (m Model) Init() tea.Cmd {
 	cmds := []tea.Cmd{
 		tea.RequestBackgroundColor,
 		m.tabs[m.active].Init(),
+	}
+	if m.deps.Eng != nil && m.deps.Eng.GitHub().Authenticated() {
+		for i := range m.tabs {
+			if i != m.active {
+				if cmd := m.tabs[i].Init(); cmd != nil {
+					cmds = append(cmds, cmd)
+				}
+			}
+		}
 	}
 	return m.withSpinner(cmds...)
 }
@@ -238,6 +262,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			cmds = append(cmds, cmd)
 		}
 	}
+	m.syncWorkflowSnapshot()
 	return m, m.withSpinner(cmds...)
 }
 
@@ -282,7 +307,14 @@ func (m Model) handleDomainMsg(msg tea.Msg) (tea.Model, tea.Cmd, bool) {
 	case openInSyncMsg:
 		next, cmd := m.handleOpenInSync(msg)
 		return next, cmd, true
+	case openInPinsMsg:
+		next, cmd := m.handleOpenInPins(msg)
+		return next, cmd, true
+	case openInFeaturesMsg:
+		next, cmd := m.handleOpenInFeatures(msg)
+		return next, cmd, true
 	case dataMutatedMsg:
+		m.syncWorkflowSnapshot()
 		return m, m.handleDataMutated(msg), true
 	case askpassPromptMsg:
 		m.askpass = newAskpassModal(msg.prompt, msg.reply)
@@ -338,8 +370,46 @@ func (m Model) handleOpenInSync(msg openInSyncMsg) (tea.Model, tea.Cmd) {
 		st.SetBranch(msg.branch)
 		m.tabs[2] = st
 	}
+	m.syncWorkflowSnapshot()
 	m, cmd := m.setActive(2)
 	statusCmd := m.setStatus("branch "+msg.branch+" loaded in Sync", false)
+	return m, m.withSpinner(cmd, statusCmd)
+}
+
+func (m Model) handleOpenInPins(msg openInPinsMsg) (tea.Model, tea.Cmd) {
+	if len(m.tabs) <= 1 {
+		return m, nil
+	}
+	var selectCmd tea.Cmd
+	if at, ok := m.tabs[1].(*alignTab); ok {
+		selectCmd = at.SelectBranch(msg.branch)
+		m.tabs[1] = at
+	}
+	m.syncWorkflowSnapshot()
+	m, cmd := m.setActive(1)
+	label := "opened Pins"
+	if msg.branch != "" {
+		label = "branch " + msg.branch + " opened in Pins"
+	}
+	statusCmd := m.setStatus(label, false)
+	return m, m.withSpinner(cmd, selectCmd, statusCmd)
+}
+
+func (m Model) handleOpenInFeatures(msg openInFeaturesMsg) (tea.Model, tea.Cmd) {
+	if len(m.tabs) <= 3 {
+		return m, nil
+	}
+	if ft, ok := m.tabs[3].(*featureTab); ok {
+		ft.FilterBranch(msg.branch)
+		m.tabs[3] = ft
+	}
+	m.syncWorkflowSnapshot()
+	m, cmd := m.setActive(3)
+	label := "opened Features"
+	if msg.branch != "" {
+		label = "Features filtered to " + msg.branch
+	}
+	statusCmd := m.setStatus(label, false)
 	return m, m.withSpinner(cmd, statusCmd)
 }
 
@@ -359,7 +429,45 @@ func (m Model) handleDataMutated(msg dataMutatedMsg) tea.Cmd {
 			cmds = append(cmds, c)
 		}
 	}
+	if msg.refreshFeatures && len(m.tabs) > 3 {
+		if ft, ok := m.tabs[3].(*featureTab); ok && !ft.loading {
+			cmds = append(cmds, ft.refreshCmd())
+		}
+	}
 	return m.withSpinner(cmds...)
+}
+
+func (m Model) syncWorkflowSnapshot() {
+	var snap workflowSnapshot
+	if len(m.tabs) > 0 {
+		if pt, ok := m.tabs[0].(*prsTab); ok {
+			snap.PRs = pt.entries
+			snap.PRsLoaded = !pt.last.IsZero() && !pt.fromCache || len(pt.entries) > 0
+		}
+	}
+	if len(m.tabs) > 1 {
+		if at, ok := m.tabs[1].(*alignTab); ok {
+			snap.Reports = at.reports
+		}
+	}
+	if len(m.tabs) > 3 {
+		if ft, ok := m.tabs[3].(*featureTab); ok {
+			snap.Features = ft.branches
+			snap.FeaturesLoaded = !ft.updated.IsZero() || len(ft.branches) > 0
+		}
+	}
+	for _, tab := range m.tabs {
+		switch t := tab.(type) {
+		case *prsTab:
+			t.wf = snap
+		case *alignTab:
+			t.wf = snap
+		case *syncTab:
+			t.wf = snap
+		case *featureTab:
+			t.wf = snap
+		}
+	}
 }
 
 func (m Model) handlePaste(msg tea.PasteMsg) (tea.Model, tea.Cmd) {
@@ -598,6 +706,7 @@ func (m Model) setActive(idx int) (Model, tea.Cmd) {
 	}
 	m.active = idx
 	m.log.focused = false
+	m.syncWorkflowSnapshot()
 	cmd := m.tabs[idx].OnEnter()
 	return m, m.withSpinner(cmd)
 }

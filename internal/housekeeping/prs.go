@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -72,7 +71,7 @@ func collectUpdatePRs(ctx context.Context, eng *Engine, extraRepos []string, emi
 		all = append(all, entries...)
 		mu.Unlock()
 	})
-	sortPRsWithChecks(all)
+	SortPRsByDependency(cfg, all)
 	if len(errs) > 0 {
 		return all, errors.Join(errs...)
 	}
@@ -128,13 +127,8 @@ func scanRepoPRs(ctx context.Context, eng *Engine, cfg *config.Config, repo stri
 	return entries, nil
 }
 
-func sortPRsWithChecks(entries []PRWithChecks) {
-	sort.Slice(entries, func(i, j int) bool {
-		if entries[i].Info.Repo != entries[j].Info.Repo {
-			return entries[i].Info.Repo < entries[j].Info.Repo
-		}
-		return entries[i].Info.Number < entries[j].Info.Number
-	})
+func sortPRsWithChecks(cfg *config.Config, entries []PRWithChecks) {
+	SortPRsByDependency(cfg, entries)
 }
 
 // prSnapshotTTL bounds how old an instantly displayed PR list may be. The
@@ -238,7 +232,7 @@ func scanOpenUpdatePRs(ctx context.Context, eng *Engine, repos []string) (map[st
 			index[pr.BaseRef] = append(index[pr.BaseRef], OpenUpdatePR{
 				Repo:      repo,
 				Number:    pr.Number,
-				Kind:      updatePRKind(pr.HeadRef, pr.Title),
+				Kind:      PRPinKind(pr.HeadRef, pr.Title),
 				URL:       pr.URL,
 				HeadOwner: pr.HeadOwner,
 				HeadSHA:   pr.HeadSHA,
@@ -269,7 +263,9 @@ func populateUpdatePRChecks(ctx context.Context, eng *Engine, index map[string][
 	})
 }
 
-func updatePRKind(headRef, title string) PinKind {
+// PRPinKind classifies an update PR as PinGo, PinMeta, or PinGoMeta from its
+// head branch prefix and title.
+func PRPinKind(headRef, title string) PinKind {
 	switch {
 	case strings.HasPrefix(headRef, "dep/update-go-meta-"):
 		return PinGoMeta

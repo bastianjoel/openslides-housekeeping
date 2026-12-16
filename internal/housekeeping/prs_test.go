@@ -227,13 +227,13 @@ func assertCleanupCase(t *testing.T, c cleanupBranchCase) {
 }
 
 func TestUpdatePRKindTitleFallback(t *testing.T) {
-	if got := updatePRKind("custom/meta-bump", "Update meta repository (main)"); got != PinMeta {
+	if got := PRPinKind("custom/meta-bump", "Update meta repository (main)"); got != PinMeta {
 		t.Errorf("meta title fallback = %q, want meta", got)
 	}
-	if got := updatePRKind("custom/both", "Update openslides-go and meta repository"); got != PinGoMeta {
+	if got := PRPinKind("custom/both", "Update openslides-go and meta repository"); got != PinGoMeta {
 		t.Errorf("combined title fallback = %q, want go+meta", got)
 	}
-	if got := updatePRKind("dep/update-go-main", "whatever"); got != PinGo {
+	if got := PRPinKind("dep/update-go-main", "whatever"); got != PinGo {
 		t.Errorf("go prefix = %q, want go", got)
 	}
 }

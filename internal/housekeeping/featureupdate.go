@@ -7,7 +7,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -94,8 +93,9 @@ type FeatureUpdateOptions struct {
 // FeatureBranches lists the feature branches (branches with the configured
 // FeaturePrefix) of the main repo and all its submodule repos, with their
 // ahead/behind state relative to main and the head commit time (the stale
-// classification input). Results are ordered by branch name, then repo, so
-// the same feature branch across repos stays grouped. The same branch name
+// classification input). Results are ordered by branch name, then dependency
+// tier (meta -> go -> services -> main repo), then repo, so the same feature
+// branch across repos stays grouped in execution order. The same branch name
 // can live in several repos; every occurrence is listed with its Repo. A
 // submodule repo that cannot be inspected is skipped; a failure on the main
 // repo is an error.
@@ -121,14 +121,8 @@ func (e *Engine) FeatureBranches(ctx context.Context) ([]FeatureBranch, error) {
 		return nil, err
 	}
 
-	// Grouped by branch name (the pane groups its rows by feature branch),
-	// repos in name order within a group.
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Name != out[j].Name {
-			return out[i].Name < out[j].Name
-		}
-		return out[i].Repo < out[j].Repo
-	})
+	// Grouped by branch name and dependency order within each group.
+	SortFeatureBranches(e.cfg, out)
 	return out, nil
 }
 
