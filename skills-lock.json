@@ -1,0 +1,19 @@
+{
+  "skills": {
+    "bubbletea": {
+      "commit": "f259496ed7f959b3400c57e2d3d4d0a548d4b6a3",
+      "computedHash": "11c99663af85152abae7cbc2dbde728f4fbb33bc736e1e3046e63eb6fb2460a2",
+      "skillPath": ".agents/skills/bubbletea/SKILL.md",
+      "source": "1024XEngineer/bytemind",
+      "sourceType": "github"
+    },
+    "bubbletea-code-review": {
+      "commit": "f259496ed7f959b3400c57e2d3d4d0a548d4b6a3",
+      "computedHash": "0ea9f9522cdf60cd4225d0c944549d7e2ad1d749986cb080ed682957c75b13a0",
+      "skillPath": ".agents/skills/bubbletea-code-review/SKILL.md",
+      "source": "1024XEngineer/bytemind",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}
