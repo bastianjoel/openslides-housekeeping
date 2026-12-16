@@ -147,8 +147,9 @@ openslides-housekeeping sync -b main --go-target main --meta-target 41dea1f2
 
 Empty targets are resolved automatically:
 
-- **go target**: the `lib/openslides-go` gitlink on the branch (majority
-  pin if the branch does not exist in the main repo);
+- **go target**: the `lib/openslides-go` gitlink on the branch; for
+  branches the main repo does not carry, the head of the openslides-go
+  branch itself (majority pin only as a last resort, when neither exists);
 - **meta target**: the majority pin among the service repos of the branch;
   when several pins are equally common, the newest commit wins. The meta
   pin of openslides-go itself is not counted — it is tracked independently.

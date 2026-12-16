@@ -40,8 +40,14 @@ type BranchReport struct {
 	Branch    string
 	MainSHA   string
 	GoGitlink string // commit of lib/openslides-go on this branch
-	GoPins    []Pin
-	MetaPins  []Pin
+	// GoBranchHead is the head of the openslides-go branch itself. It is
+	// the go alignment reference when the main repo does not carry the
+	// branch (and therefore has no gitlink): the majority pin of the
+	// services cannot serve as reference there, it would call every
+	// consistent set of lagging pins aligned.
+	GoBranchHead string
+	GoPins       []Pin
+	MetaPins     []Pin
 
 	// TargetGo / TargetMeta are the recommended alignment targets.
 	TargetGo   string
@@ -297,6 +303,13 @@ func (e *Engine) Report(ctx context.Context, branch string) (*BranchReport, erro
 			report.GoGitlink = sha
 		}
 	}
+	if report.GoGitlink == "" {
+		// Without a gitlink the head of the openslides-go branch is the
+		// reference the go pins should match.
+		if head, err := e.gh.BranchHead(ctx, e.cfg.GoRepo, branch); err == nil {
+			report.GoBranchHead = head
+		}
+	}
 
 	sort.Slice(report.GoPins, func(i, j int) bool { return report.GoPins[i].Service < report.GoPins[j].Service })
 	sort.Slice(report.MetaPins, func(i, j int) bool { return report.MetaPins[i].Service < report.MetaPins[j].Service })
@@ -439,7 +452,24 @@ func (e *Engine) evaluateAlignment(ctx context.Context, report *BranchReport) {
 				e.cfg.GoRepo, ShortSHA(gitlinkSHA)))
 		}
 	}
+	if report.GoGitlink == "" && report.GoBranchHead != "" && len(report.GoPins) > 0 {
+		mismatch := false
+		for _, p := range report.GoPins {
+			if !SHAEquals(p.SHA, report.GoBranchHead) {
+				mismatch = true
+				break
+			}
+		}
+		if mismatch {
+			report.Issues = append(report.Issues, fmt.Sprintf(
+				"services do not match head of %s@%s %s",
+				e.cfg.GoRepo, report.Branch, ShortSHA(report.GoBranchHead)))
+		}
+	}
 	report.TargetGo = report.GoGitlink
+	if report.TargetGo == "" {
+		report.TargetGo = report.GoBranchHead
+	}
 	if report.TargetGo == "" && len(report.GoPins) > 0 {
 		report.TargetGo = majoritySHA(report.GoPins)
 	}

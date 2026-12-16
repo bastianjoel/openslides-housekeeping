@@ -646,11 +646,27 @@ func (t *alignTab) renderDetail(branch string, width, height int) string {
 		sel = t.pinCursor
 	}
 
-	// Go section.
-	b.WriteString(t.renderPinSection(branch, "openslides-go", report.GoGitlink, report.TargetGo,
-		report.GoPins, report.GoAligned, sel, 0, width))
+	// Go section. The reference is the gitlink of lib/openslides-go; for
+	// branches the main repo does not carry it is the head of the
+	// openslides-go branch itself.
+	goRef, goRefLabel := report.GoGitlink, "gitlink"
+	if goRef == "" && report.GoBranchHead != "" {
+		goRef, goRefLabel = report.GoBranchHead, "branch head"
+	}
+	// Equal pins that disagree with the reference are not aligned.
+	goAligned := report.GoAligned
+	if report.TargetGo != "" {
+		for _, p := range report.GoPins {
+			if !housekeeping.SHAEquals(p.SHA, report.TargetGo) {
+				goAligned = false
+				break
+			}
+		}
+	}
+	b.WriteString(t.renderPinSection(branch, "openslides-go", goRef, goRefLabel, report.TargetGo,
+		report.GoPins, goAligned, sel, 0, width))
 	b.WriteString("\n")
-	b.WriteString(t.renderPinSection(branch, "openslides-meta", "", report.TargetMeta,
+	b.WriteString(t.renderPinSection(branch, "openslides-meta", "", "", report.TargetMeta,
 		report.MetaPins, report.MetaAligned, sel, len(report.GoPins), width))
 
 	if len(report.Issues) > 0 {
@@ -675,7 +691,7 @@ func (t *alignTab) renderDetail(branch string, width, height int) string {
 	return b.String()
 }
 
-func (t *alignTab) renderPinSection(branch, title, gitlink, target string, pins []housekeeping.Pin, aligned bool, sel, offset, width int) string {
+func (t *alignTab) renderPinSection(branch, title, reference, referenceLabel, target string, pins []housekeeping.Pin, aligned bool, sel, offset, width int) string {
 	var b strings.Builder
 	header := fmt.Sprintf("%s (%d pins)", title, len(pins))
 	if aligned && len(pins) > 0 {
@@ -687,10 +703,10 @@ func (t *alignTab) renderPinSection(branch, title, gitlink, target string, pins 
 	}
 	b.WriteString(header + "\n")
 
-	if gitlink != "" {
-		b.WriteString("  " + styleDim.Render("gitlink ") + housekeeping.ShortSHA(gitlink) + "\n")
+	if reference != "" {
+		b.WriteString("  " + styleDim.Render(referenceLabel+" ") + housekeeping.ShortSHA(reference) + "\n")
 	}
-	if target != "" && target != gitlink {
+	if target != "" && target != reference {
 		b.WriteString("  " + styleDim.Render("target ") + housekeeping.ShortSHA(target) + "\n")
 	}
 
