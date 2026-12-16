@@ -9,8 +9,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
+	"charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 
 	"github.com/OpenSlides/openslides-housekeeping/internal/askpass"
 	"github.com/OpenSlides/openslides-housekeeping/internal/config"
@@ -131,7 +131,7 @@ func Run(_ context.Context, eng *housekeeping.Engine) error {
 	}
 	defer stopAskpass()
 
-	p := tea.NewProgram(m, tea.WithAltScreen())
+	p := tea.NewProgram(m)
 	ui.Send = p.Send
 	ui.SetStatus = func(msg string, isErr bool) {
 		m.st.status = msg
@@ -157,13 +157,19 @@ func openURL(url string) {
 }
 
 func (m Model) Init() tea.Cmd {
-	return tea.Batch(spinnerTick(), m.tabs[m.active].Init())
+	return tea.Batch(spinnerTick(), m.tabs[m.active].Init(), tea.RequestBackgroundColor)
 }
 
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
 		m.width, m.height = msg.Width, msg.Height
+		return m, nil
+
+	case tea.BackgroundColorMsg:
+		// The terminal answered the background color query: adapt the
+		// palette so dim text stays readable on light terminals.
+		applyBackground(msg.IsDark())
 		return m, nil
 
 	case askpassPromptMsg:
@@ -189,7 +195,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
-	if key, ok := msg.(tea.KeyMsg); ok {
+	if key, ok := msg.(tea.KeyPressMsg); ok {
 		// An open passphrase prompt swallows everything.
 		if m.st.askpassPrompt != "" {
 			return m.updateAskpass(key)
@@ -260,7 +266,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, tea.Batch(cmds...)
 }
 
-func (m Model) updateAskpass(key tea.KeyMsg) (tea.Model, tea.Cmd) {
+func (m Model) updateAskpass(key tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	switch key.String() {
 	case "enter":
 		return m, m.answerAskpass(string(m.st.askpassBuf))
@@ -273,8 +279,8 @@ func (m Model) updateAskpass(key tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 	default:
-		if len(key.Runes) > 0 {
-			m.st.askpassBuf = append(m.st.askpassBuf, key.Runes...)
+		if key.Text != "" {
+			m.st.askpassBuf = append(m.st.askpassBuf, []rune(key.Text)...)
 		}
 		return m, nil
 	}
@@ -291,7 +297,7 @@ func (m Model) answerAskpass(answer string) tea.Cmd {
 	return nil
 }
 
-func (m Model) updateConfirm(key tea.KeyMsg) (tea.Model, tea.Cmd) {
+func (m Model) updateConfirm(key tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	switch key.String() {
 	case "y", "Y", "enter":
 		run := m.st.confirmRun
@@ -316,7 +322,7 @@ func (m Model) updateConfirm(key tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-func (m Model) routeKey(key tea.KeyMsg) (tea.Model, tea.Cmd) {
+func (m Model) routeKey(key tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	tab, cmd := m.tabs[m.active].Update(key)
 	_ = tab
 	return m, cmd
@@ -332,7 +338,15 @@ func (m Model) setActive(idx int) (tea.Model, tea.Cmd) {
 	return m, cmd
 }
 
-func (m Model) View() string {
+func (m Model) View() tea.View {
+	v := tea.NewView(m.layout())
+	// Alternate screen buffer: the housekeeping UI owns the whole screen
+	// and restores the user's shell on exit.
+	v.AltScreen = true
+	return v
+}
+
+func (m Model) layout() string {
 	if m.width == 0 || m.height == 0 {
 		return "starting…"
 	}
@@ -395,9 +409,12 @@ func (m Model) renderHeader() string {
 			tabsBar += styleTab.Render(" " + label + " ")
 		}
 	}
+	// Same single-line guarantee as the footer: clamp to the terminal width
+	// so long titles or warnings never wrap.
+	clamp := lipgloss.NewStyle().MaxWidth(m.width)
 	return lipgloss.JoinVertical(lipgloss.Left,
-		title,
-		lipgloss.NewStyle().PaddingLeft(1).Render(tabsBar),
+		clamp.Render(title),
+		clamp.Render(lipgloss.NewStyle().PaddingLeft(1).Render(tabsBar)),
 	)
 }
 
@@ -419,28 +436,77 @@ func (m Model) renderFooter() string {
 
 	help := m.tabs[m.active].Help()
 
+	// Keep the footer on a single line: the left part is padded to a fixed
+	// width so the key hints sit flush in the right corner, and truncated
+	// first when it overflows so the hints stay visible. Without the
+	// truncation, long status messages push the help text past the right
+	// edge, where terminals wrap it onto a second line.
+	helpWidth := min(m.width-2, lipgloss.Width(help))
+	leftWidth := max(1, m.width-helpWidth-2)
+
 	left := spinner + status
 	if info := m.tabs[m.active].InfoLabel(); info != "" {
 		left = styleDim.Render("⟳ "+info) + " " + left
 	}
+	// MaxWidth truncates (lipgloss v2.1 Width word-wraps instead, which
+	// would split the status over multiple lines); pad manually so the key
+	// hints stay flush in the right corner.
+	leftStyled := lipgloss.NewStyle().MaxWidth(leftWidth).Render(left)
+	if pad := leftWidth - lipgloss.Width(leftStyled); pad > 0 {
+		leftStyled += strings.Repeat(" ", pad)
+	}
 	line := lipgloss.JoinHorizontal(lipgloss.Top,
-		lipgloss.NewStyle().Width(max(1, m.width-lipgloss.Width(help)-2)).Render(left),
+		leftStyled,
 		styleDim.Render(help),
 	)
+	line = lipgloss.NewStyle().MaxWidth(m.width).Render(line)
 	return styleFooter.Render(line)
+}
+
+// wrapText greedily wraps plain text at word boundaries so each line fits
+// width display columns. Overlay bodies are plain text, so no ANSI handling
+// is needed.
+func wrapText(s string, width int) string {
+	if width < 1 {
+		return s
+	}
+	var out []string
+	for _, para := range strings.Split(s, "\n") {
+		if strings.TrimSpace(para) == "" {
+			out = append(out, "")
+			continue
+		}
+		line := ""
+		for _, word := range strings.Fields(para) {
+			switch {
+			case line == "":
+				line = word
+			case lipgloss.Width(line)+1+lipgloss.Width(word) <= width:
+				line += " " + word
+			default:
+				out = append(out, line)
+				line = word
+			}
+		}
+		out = append(out, line)
+	}
+	return strings.Join(out, "\n")
 }
 
 // renderOverlay draws a centered box on top of the current content.
 func renderOverlay(width, height int, content, title, body string) string {
+	// Total box width = inner + padding (2+2) + border (1+1); keep the box
+	// inside width-4 so the MaxWidth safety net never eats the right border.
+	inner := max(20, width-10)
 	box := lipgloss.NewStyle().
 		Border(lipgloss.RoundedBorder()).
-		BorderForeground(lipgloss.Color("212")).
+		BorderForeground(colorPink).
 		Padding(1, 2).
 		MaxWidth(width - 4).
-		Render(styleTitle.Render(title) + "\n\n" + body)
+		Render(styleTitle.Render(title) + "\n\n" + wrapText(body, inner))
 
 	return lipgloss.Place(width, height, lipgloss.Center, lipgloss.Center, box,
 		lipgloss.WithWhitespaceChars(" "),
-		lipgloss.WithWhitespaceForeground(lipgloss.Color("236")),
+		lipgloss.WithWhitespaceStyle(lipgloss.NewStyle().Background(colorOverlay)),
 	)
 }

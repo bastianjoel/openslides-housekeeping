@@ -2,22 +2,28 @@ package tui
 
 import (
 	"fmt"
+	"image/color"
 	"sort"
 	"strings"
 	"unicode/utf8"
 
-	"github.com/charmbracelet/lipgloss"
+	"charm.land/lipgloss/v2"
 
 	"github.com/OpenSlides/openslides-housekeeping/internal/ghserv"
 )
 
+// Palette. Dark is the default: many terminals never answer the background
+// color query, and the UI is designed for dark backgrounds. When a terminal
+// reports a light background, applyBackground swaps in colors that keep
+// their contrast on white — the dim gray in particular is unreadable there.
 var (
-	colorOK     = lipgloss.Color("70")
-	colorWarn   = lipgloss.Color("214")
-	colorErr    = lipgloss.Color("196")
-	colorDim    = lipgloss.Color("244")
-	colorAccent = lipgloss.Color("75")
-	colorPink   = lipgloss.Color("212")
+	colorOK      = lipgloss.Color("70")
+	colorWarn    = lipgloss.Color("214")
+	colorErr     = lipgloss.Color("196")
+	colorDim     = lipgloss.Color("244")
+	colorAccent  = lipgloss.Color("75")
+	colorPink    = lipgloss.Color("212")
+	colorOverlay = lipgloss.Color("236")
 )
 
 var (
@@ -33,6 +39,39 @@ var (
 	styleErr        = lipgloss.NewStyle().Foreground(colorErr)
 	styleCursor     = lipgloss.NewStyle().Bold(true).Foreground(colorAccent)
 )
+
+// applyBackground rebuilds the palette for the terminal's background color,
+// as reported by tea.BackgroundColorMsg. The light variants borrow GitHub's
+// light palette: same hues, but dark enough to read on white.
+func applyBackground(isDark bool) {
+	pick := func(light, dark string) color.Color {
+		return lipgloss.LightDark(isDark)(lipgloss.Color(light), lipgloss.Color(dark))
+	}
+
+	colorOK = pick("#1a7f37", "70")
+	colorWarn = pick("#9a6700", "214")
+	colorErr = pick("#cf222e", "196")
+	colorDim = pick("#59636e", "244")
+	colorAccent = pick("#0969da", "75")
+	colorPink = pick("#bf3989", "212")
+	colorOverlay = pick("252", "236")
+
+	styleTitle = lipgloss.NewStyle().Bold(true).Foreground(colorPink)
+	styleTab = lipgloss.NewStyle().Foreground(colorDim)
+	if isDark {
+		styleActiveTab = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("230")).Background(lipgloss.Color("97"))
+	} else {
+		styleActiveTab = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#ffffff")).Background(lipgloss.Color("#0969da"))
+	}
+	styleFooter = lipgloss.NewStyle().Foreground(colorDim)
+	styleHeaderCell = lipgloss.NewStyle().Bold(true).Foreground(colorDim)
+	styleDim = lipgloss.NewStyle().Foreground(colorDim)
+	styleAccent = lipgloss.NewStyle().Foreground(colorAccent)
+	styleOK = lipgloss.NewStyle().Foreground(colorOK)
+	styleWarn = lipgloss.NewStyle().Foreground(colorWarn)
+	styleErr = lipgloss.NewStyle().Foreground(colorErr)
+	styleCursor = lipgloss.NewStyle().Bold(true).Foreground(colorAccent)
+}
 
 // checksLabel returns a short, colored label for a check summary.
 func checksLabel(summary *ghserv.CheckSummary) string {
@@ -148,4 +187,23 @@ func cell(s string, w int) string {
 // row builds a table row from already formatted cells.
 func row(cells ...string) string {
 	return strings.Join(cells, " ")
+}
+
+// fitLines returns s padded or truncated to exactly height lines, so a pane
+// never grows past its allotted space (which would push the footer off
+// screen) and never leaves a ragged gap. Each line carries its own ANSI
+// styling, so splitting on newlines is safe.
+func fitLines(s string, height int) string {
+	if height <= 0 {
+		return ""
+	}
+	lines := strings.Split(s, "\n")
+	if len(lines) > height {
+		lines = lines[:height]
+	} else {
+		for len(lines) < height {
+			lines = append(lines, "")
+		}
+	}
+	return strings.Join(lines, "\n")
 }

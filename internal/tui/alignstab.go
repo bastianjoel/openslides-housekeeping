@@ -7,8 +7,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
+	"charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 
 	"github.com/OpenSlides/openslides-housekeeping/internal/ghserv"
 	"github.com/OpenSlides/openslides-housekeeping/internal/housekeeping"
@@ -339,7 +339,7 @@ func (t *alignTab) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		t.fetchOpenPRs()
 		return nil, nil
 
-	case tea.KeyMsg:
+	case tea.KeyPressMsg:
 		switch msg.String() {
 		case "j", "down":
 			if t.detail {
@@ -364,7 +364,7 @@ func (t *alignTab) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				t.detail = false
 			}
 			return nil, nil
-		case " ":
+		case "space":
 			// Mark the pin under the cursor for selective PR creation.
 			if t.detail {
 				if pin, ok := t.selectedPin(); ok {
@@ -850,10 +850,7 @@ func (t *alignTab) renderBranchList(width, height int) string {
 		}
 		b.WriteString(marker + glyph + " " + cell(branch, width-4) + "\n")
 	}
-	for strings.Count(b.String(), "\n") < height {
-		b.WriteString("\n")
-	}
-	return b.String()
+	return fitLines(b.String(), height)
 }
 
 // staleAgeLabel renders a duration as a friendly age threshold, e.g.
@@ -927,10 +924,7 @@ func (t *alignTab) renderDetail(branch string, width, height int) string {
 		}
 	}
 
-	for strings.Count(b.String(), "\n") < height {
-		b.WriteString("\n")
-	}
-	return b.String()
+	return fitLines(b.String(), height)
 }
 
 func (t *alignTab) renderPinSection(branch, title, reference, referenceLabel, target string, pins []housekeeping.Pin, aligned bool, sel, offset, width int) string {

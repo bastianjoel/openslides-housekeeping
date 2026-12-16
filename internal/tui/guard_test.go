@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/charmbracelet/bubbletea"
+	"charm.land/bubbletea/v2"
 
 	"github.com/OpenSlides/openslides-housekeeping/internal/config"
 	"github.com/OpenSlides/openslides-housekeeping/internal/ghserv"
@@ -39,8 +39,8 @@ func newUIStub() *uiStub {
 	return s
 }
 
-func keyRune(r rune) tea.KeyMsg {
-	return tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}}
+func keyRune(r rune) tea.KeyPressMsg {
+	return tea.KeyPressMsg{Code: r, Text: string(r)}
 }
 
 func TestPRSBusyGuardsDoubleMerge(t *testing.T) {

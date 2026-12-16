@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/charmbracelet/bubbletea"
+	"charm.land/bubbletea/v2"
 
 	"github.com/OpenSlides/openslides-housekeeping/internal/ghserv"
 	"github.com/OpenSlides/openslides-housekeeping/internal/housekeeping"
@@ -130,7 +130,7 @@ func (t *syncTab) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		t.ui.SetStatus(fmt.Sprintf("sync done: %d/%d ok", ok, len(msg.results)), false)
 		return nil, nil
 
-	case tea.KeyMsg:
+	case tea.KeyPressMsg:
 		if t.insert {
 			return t.updateInsert(msg)
 		}
@@ -257,7 +257,7 @@ func (t *syncTab) requestExecute() {
 	)
 }
 
-func (t *syncTab) updateInsert(key tea.KeyMsg) (tea.Model, tea.Cmd) {
+func (t *syncTab) updateInsert(key tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	switch key.String() {
 	case "esc":
 		t.insert = false
@@ -279,8 +279,8 @@ func (t *syncTab) updateInsert(key tea.KeyMsg) (tea.Model, tea.Cmd) {
 		})
 		return nil, nil
 	default:
-		if len(key.Runes) > 0 {
-			ch := string(key.Runes)
+		if key.Text != "" {
+			ch := key.Text
 			t.mutateFocused(func(s string) string { return s + ch })
 		}
 		return nil, nil
@@ -385,10 +385,7 @@ func (t *syncTab) View(width, height int) string {
 		}
 	}
 
-	for strings.Count(b.String(), "\n") < height {
-		b.WriteString("\n")
-	}
-	return b.String()
+	return fitLines(b.String(), height)
 }
 
 func onOff(b bool) string {

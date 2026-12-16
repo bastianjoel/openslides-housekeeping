@@ -7,8 +7,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
+	"charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 
 	"github.com/OpenSlides/openslides-housekeeping/internal/ghserv"
 	"github.com/OpenSlides/openslides-housekeeping/internal/housekeeping"
@@ -214,7 +214,7 @@ func (t *prsTab) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// state as soon as it is reported.
 		return nil, t.reload()
 
-	case tea.KeyMsg:
+	case tea.KeyPressMsg:
 		switch msg.String() {
 		case "j", "down":
 			if t.cursor < len(t.entries)-1 {
@@ -250,7 +250,7 @@ func (t *prsTab) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				t.expanded[k] = !t.expanded[k]
 			}
 			return nil, nil
-		case " ":
+		case "space":
 			if e, ok := t.selected(); ok {
 				t.toggleMarked(e)
 			}
@@ -643,10 +643,7 @@ func (t *prsTab) View(width, height int) string {
 	for _, l := range lines {
 		b.WriteString(l + "\n")
 	}
-	for strings.Count(b.String(), "\n") < height {
-		b.WriteString("\n")
-	}
-	return b.String()
+	return fitLines(b.String(), height)
 }
 
 func titleWidth(width int) int {

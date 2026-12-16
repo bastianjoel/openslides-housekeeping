@@ -5,7 +5,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/charmbracelet/lipgloss"
+	"charm.land/lipgloss/v2"
 
 	"github.com/OpenSlides/openslides-housekeeping/internal/ghserv"
 )
@@ -216,11 +216,15 @@ func renderLogPane(log *activityLog, width, bodyLines, spinnerIdx int) string {
 	for i := start; i < len(log.lines); i++ {
 		line := log.lines[i]
 		text := lipgloss.NewStyle().MaxWidth(inner - 2).Render(line.label)
+		// Clamp the whole row to the pane's inner width: long notes would
+		// otherwise wrap inside the border and corrupt the box.
+		clamp := lipgloss.NewStyle().MaxWidth(inner)
+		var row string
 		switch {
 		case line.active:
-			b.WriteString(styleAccent.Render(frame) + " " + text + "\n")
+			row = styleAccent.Render(frame) + " " + text
 		case line.kind == logInfo:
-			b.WriteString(styleDim.Render("  "+line.label) + "\n")
+			row = styleDim.Render("  " + line.label)
 		default:
 			mark := styleErr.Render("✘")
 			if line.ok {
@@ -233,8 +237,9 @@ func renderLogPane(log *activityLog, width, bodyLines, spinnerIdx int) string {
 			if line.elapsed > 0 {
 				suffix += styleDim.Render(" " + line.elapsed.Round(10*time.Millisecond).String())
 			}
-			b.WriteString(mark + " " + text + suffix + "\n")
+			row = mark + " " + text + suffix
 		}
+		b.WriteString(clamp.Render(row) + "\n")
 	}
 	if len(log.lines) == 0 {
 		b.WriteString(styleDim.Render("no activity yet") + "\n")
