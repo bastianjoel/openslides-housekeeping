@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"fmt"
 	"strings"
 
 	"charm.land/bubbles/v2/key"
@@ -14,6 +15,7 @@ type globalKeyMap struct {
 	Tab2      key.Binding
 	Tab3      key.Binding
 	Tab4      key.Binding
+	Tab5      key.Binding
 	NextTab   key.Binding
 	PrevTab   key.Binding
 	ToggleLog key.Binding
@@ -28,6 +30,7 @@ var globalKeys = globalKeyMap{
 	Tab2:      key.NewBinding(key.WithKeys("2"), key.WithHelp("2", "Pins tab")),
 	Tab3:      key.NewBinding(key.WithKeys("3"), key.WithHelp("3", "Sync tab")),
 	Tab4:      key.NewBinding(key.WithKeys("4"), key.WithHelp("4", "Features tab")),
+	Tab5:      key.NewBinding(key.WithKeys("5"), key.WithHelp("5", "Docker tab")),
 	NextTab:   key.NewBinding(key.WithKeys("tab"), key.WithHelp("tab", "next tab")),
 	PrevTab:   key.NewBinding(key.WithKeys("shift+tab"), key.WithHelp("shift+tab", "prev tab")),
 	ToggleLog: key.NewBinding(key.WithKeys("v"), key.WithHelp("v", "toggle log")),
@@ -172,12 +175,13 @@ type helpSection struct {
 	Bindings []key.Binding
 }
 
-// globalHelpSection returns the universal keybindings section for the ? modal.
-func globalHelpSection() helpSection {
+// globalHelpSection returns the universal keybindings section for the ?
+// modal. tabCount is the number of tabs, used to render the "1-N" switch hint.
+func globalHelpSection(tabCount int) helpSection {
 	return helpSection{
 		Title: "Global",
 		Bindings: []key.Binding{
-			key.NewBinding(key.WithHelp("1-4 / tab", "switch tabs")),
+			key.NewBinding(key.WithHelp(fmt.Sprintf("1-%d / tab", max(1, tabCount)), "switch tabs")),
 			globalKeys.ToggleLog,
 			globalKeys.FocusLog,
 			globalKeys.Help,

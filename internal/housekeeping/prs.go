@@ -127,10 +127,6 @@ func scanRepoPRs(ctx context.Context, eng *Engine, cfg *config.Config, repo stri
 	return entries, nil
 }
 
-func sortPRsWithChecks(cfg *config.Config, entries []PRWithChecks) {
-	SortPRsByDependency(cfg, entries)
-}
-
 // prSnapshotTTL bounds how old an instantly displayed PR list may be. The
 // list is only a starting point — every load refreshes it in the background
 // — so a long TTL is safe.

@@ -5,11 +5,13 @@ package tui
 import (
 	"context"
 	"fmt"
+	"os"
 	"time"
 
 	"charm.land/bubbletea/v2"
 
 	"github.com/OpenSlides/openslides-housekeeping/internal/askpass"
+	"github.com/OpenSlides/openslides-housekeeping/internal/dockerreg"
 	"github.com/OpenSlides/openslides-housekeeping/internal/ghserv"
 	"github.com/OpenSlides/openslides-housekeeping/internal/housekeeping"
 )
@@ -21,10 +23,18 @@ func Run(ctx context.Context, eng *housekeeping.Engine) error {
 	defer cancel()
 
 	var sendFn func(tea.Msg)
+	// The Docker tab only exists when dockerd is configured with registry
+	// mirrors; a malformed daemon.json is reported but does not block the
+	// other tabs.
+	mirrors, mirrorErr := dockerreg.LoadMirrors(dockerreg.DefaultDaemonConfigPath)
+	if mirrorErr != nil {
+		fmt.Fprintf(os.Stderr, "warning: %v\n", mirrorErr)
+	}
 	deps := Deps{
-		Ctx: runCtx,
-		Eng: eng,
-		Cfg: eng.GitHub().Cfg(),
+		Ctx:     runCtx,
+		Eng:     eng,
+		Cfg:     eng.GitHub().Cfg(),
+		Mirrors: mirrors,
 		Send: func(msg tea.Msg) {
 			if sendFn != nil {
 				sendFn(msg)

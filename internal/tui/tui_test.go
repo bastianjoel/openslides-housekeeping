@@ -306,7 +306,7 @@ func TestRenderHelpSections(t *testing.T) {
 			navKeys.Down,
 			navKeys.Mark,
 		},
-	}, globalHelpSection())
+	}, globalHelpSection(4))
 	plain := ansiRe.ReplaceAllString(out, "")
 	lines := strings.Split(plain, "\n")
 	for _, want := range []string{"NAVIGATION", "j/k", "navigate", "space", "mark", "GLOBAL", "quit"} {

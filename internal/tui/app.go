@@ -22,6 +22,9 @@ type Deps struct {
 	Eng  *housekeeping.Engine
 	Cfg  *config.Config
 	Send func(tea.Msg)
+	// Mirrors lists the configured dockerd registry mirrors. The Docker tab
+	// only exists when at least one mirror is configured.
+	Mirrors []string
 }
 
 func (d Deps) ctx() context.Context {
@@ -153,7 +156,8 @@ type Model struct {
 	help          *helpModal
 }
 
-// newRootModel constructs the root application model with all four tabs.
+// newRootModel constructs the root application model with the standard tabs
+// plus the Docker tab when registry mirrors are configured.
 func newRootModel(deps Deps) Model {
 	sp := spinner.New(spinner.WithSpinner(spinner.MiniDot))
 	tabs := []Tab{
@@ -161,6 +165,9 @@ func newRootModel(deps Deps) Model {
 		newAlignTab(deps),
 		newSyncTab(deps),
 		newFeatureTab(deps),
+	}
+	if len(deps.Mirrors) > 0 {
+		tabs = append(tabs, newDockerTab(deps))
 	}
 	return Model{
 		deps:    deps,
@@ -564,8 +571,11 @@ func (m Model) handleFocusedLogKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd, boo
 }
 
 func (m Model) handleGlobalShortcut(msg tea.KeyPressMsg) (tea.Model, tea.Cmd, bool) {
-	tabKeys := [4]key.Binding{globalKeys.Tab1, globalKeys.Tab2, globalKeys.Tab3, globalKeys.Tab4}
+	tabKeys := [5]key.Binding{globalKeys.Tab1, globalKeys.Tab2, globalKeys.Tab3, globalKeys.Tab4, globalKeys.Tab5}
 	for i, b := range tabKeys {
+		if i >= len(m.tabs) {
+			break
+		}
 		if key.Matches(msg, b) {
 			next, cmd := m.setActive(i)
 			return next, cmd, true
@@ -612,7 +622,7 @@ func (m *Model) openHelp() {
 			Bindings: []key.Binding{globalKeys.FocusLog, logKeys.CycleFilter, logKeys.Clear, logKeys.Unfocus},
 		})
 	}
-	sections = append(sections, globalHelpSection())
+	sections = append(sections, globalHelpSection(len(m.tabs)))
 	m.help = newHelpModal(m.tabs[m.active].Name(), sections)
 }
 
