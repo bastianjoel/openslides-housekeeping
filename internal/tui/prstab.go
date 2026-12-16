@@ -21,7 +21,8 @@ type prsTab struct {
 	expanded  map[string]bool // repo#number -> show check details
 	marked    map[string]bool // repo#number -> marked for bulk merge
 	loading   bool
-	fromCache bool // entries came from the on-disk snapshot, not a fresh scan
+	busy      string // "merging"/"restarting" while a write action runs
+	fromCache bool   // entries came from the on-disk snapshot, not a fresh scan
 	err       string
 	last      time.Time
 }
@@ -57,18 +58,27 @@ type bulkMergeDoneMsg struct {
 	note   string
 }
 
+// restartDoneMsg is the outcome of restarting the failed pipelines of
+// several PRs.
+type restartDoneMsg struct {
+	restarted int
+	failed    int
+	note      string
+}
+
 func (t *prsTab) Name() string { return "PRs" }
 
 func (t *prsTab) Help() string {
+	verbose := " · v: log(" + onOff(t.ui.Log.open) + ")"
 	if len(t.marked) > 0 {
-		return fmt.Sprintf("space: unselect · m: merge %d selected · x: clear · o: open · r: refresh", len(t.marked))
+		return fmt.Sprintf("space: unselect · m: merge %d selected · R: restart failed pipelines · x: clear · o: open · r: refresh", len(t.marked)) + verbose
 	}
-	return "j/k: select · space: mark · m: merge · o: open in browser · r: refresh"
+	return "j/k: select · space: mark · m: merge · R: restart failed pipelines · o: open in browser · r: refresh" + verbose
 }
 
 func (t *prsTab) InterceptsKeys() bool { return false }
 
-func (t *prsTab) SpinnerActive() bool { return t.loading }
+func (t *prsTab) SpinnerActive() bool { return t.loading || t.busy != "" }
 
 func (t *prsTab) Init() tea.Cmd {
 	// Show the last collected list right away; the reload refreshes it in
@@ -90,8 +100,12 @@ func (t *prsTab) OnEnter() tea.Cmd {
 	return nil
 }
 
-// InfoLabel shows refresh progress or when the list was last updated.
+// InfoLabel shows refresh or action progress, or when the list was last
+// updated.
 func (t *prsTab) InfoLabel() string {
+	if t.busy != "" {
+		return t.busy + "…"
+	}
 	if t.loading {
 		if len(t.entries) > 0 {
 			return "refreshing PRs…"
@@ -117,10 +131,17 @@ func (t *prsTab) reload() tea.Cmd {
 	t.loading = true
 	eng := t.ui.Eng
 	go func() {
+		label := "refresh PR list"
+		t.ui.Send(logActionMsg{label: label})
 		_, err := housekeeping.CollectUpdatePRsStreamed(context.Background(), eng, nil,
 			func(b housekeeping.PRBatch) {
 				t.ui.Send(prsRepoMsg{repo: b.Repo, entries: b.Entries, err: b.Err})
 			})
+		note := ""
+		if err != nil {
+			note = err.Error()
+		}
+		t.ui.Send(logActionMsg{label: label, done: true, ok: err == nil, note: note})
 		t.ui.Send(prsLoadedMsg{err: err, at: time.Now()})
 	}()
 	return nil
@@ -159,6 +180,7 @@ func (t *prsTab) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return nil, nil
 
 	case mergeDoneMsg:
+		t.busy = ""
 		if msg.err != nil {
 			t.ui.SetStatus(fmt.Sprintf("merge of %s#%d failed: %v", msg.repo, msg.number, msg.err), true)
 			return nil, t.reload()
@@ -170,6 +192,7 @@ func (t *prsTab) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return nil, t.reload()
 
 	case bulkMergeDoneMsg:
+		t.busy = ""
 		t.removeMerged(msg.merged)
 		if msg.failed > 0 {
 			t.ui.SetStatus("bulk merge: "+msg.note, true)
@@ -177,6 +200,18 @@ func (t *prsTab) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			t.ui.SetStatus("merged "+msg.note, false)
 		}
 		t.clampCursor()
+		return nil, t.reload()
+
+	case restartDoneMsg:
+		t.busy = ""
+		if msg.failed > 0 {
+			t.ui.SetStatus(msg.note, true)
+		} else {
+			t.ui.SetStatus(msg.note, false)
+		}
+		t.clampCursor()
+		// The restarted runs flip the checks to pending: show the new
+		// state as soon as it is reported.
 		return nil, t.reload()
 
 	case tea.KeyMsg:
@@ -199,6 +234,9 @@ func (t *prsTab) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			t.clampCursor()
 			return nil, nil
 		case "r":
+			if t.loading {
+				return nil, nil // a refresh is already running
+			}
 			return nil, t.reload()
 		case "o":
 			if e, ok := t.selected(); ok {
@@ -225,6 +263,9 @@ func (t *prsTab) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return nil, nil
 		case "m":
 			t.requestMerge()
+			return nil, nil
+		case "R":
+			t.requestRestart()
 			return nil, nil
 		}
 	}
@@ -270,7 +311,7 @@ func (t *prsTab) selectedKey() string {
 }
 
 // replaceRepoEntries swaps the entries of one repo for the fresh ones and
-// keeps the whole list sorted by repo and number.
+// keeps the whole list sorted by base branch group, repo and number.
 func replaceRepoEntries(entries []housekeeping.PRWithChecks, repo string, fresh []housekeeping.PRWithChecks) []housekeeping.PRWithChecks {
 	out := make([]housekeeping.PRWithChecks, 0, len(entries)+len(fresh))
 	for _, e := range entries {
@@ -280,6 +321,9 @@ func replaceRepoEntries(entries []housekeeping.PRWithChecks, repo string, fresh 
 	}
 	out = append(out, fresh...)
 	sort.Slice(out, func(i, j int) bool {
+		if ki, kj := prBaseGroupKey(out[i]), prBaseGroupKey(out[j]); ki != kj {
+			return ki < kj
+		}
 		if out[i].Info.Repo != out[j].Info.Repo {
 			return out[i].Info.Repo < out[j].Info.Repo
 		}
@@ -288,9 +332,19 @@ func replaceRepoEntries(entries []housekeeping.PRWithChecks, repo string, fresh 
 	return out
 }
 
+// prBaseGroupKey orders the base branch groups of the PR list like the
+// branch list of the alignment tab (main first).
+func prBaseGroupKey(e housekeeping.PRWithChecks) string {
+	return housekeeping.BranchSortKey(e.Info.BaseRef)
+}
+
 // requestMerge merges the marked PRs when there are any, otherwise the PR
 // under the cursor.
 func (t *prsTab) requestMerge() {
+	if t.busy != "" {
+		t.ui.SetStatus("already "+t.busy, true)
+		return
+	}
 	// Bulk mode: merge every marked PR after confirming the list.
 	if len(t.marked) > 0 {
 		t.requestBulkMerge()
@@ -306,12 +360,20 @@ func (t *prsTab) requestMerge() {
 	}
 	eng := t.ui.Eng
 	info := e.Info
-	text := fmt.Sprintf("Merge %s/%s#%d — %s?", eng.GitHub().Cfg().Org, info.Repo, info.Number, info.Title)
+	text := fmt.Sprintf("Merge %s/%s#%d — %s?", t.ui.Cfg.Org, info.Repo, info.Number, info.Title)
+	label := fmt.Sprintf("merge %s#%d", info.Repo, info.Number)
 	cmd := func() tea.Msg {
+		t.ui.Send(logActionMsg{label: label})
 		sha, err := eng.GitHub().MergePR(context.Background(), info, ghserv.MergeOptions{SHA: info.HeadSHA})
+		note := ""
+		if err != nil {
+			note = err.Error()
+		}
+		t.ui.Send(logActionMsg{label: label, done: true, ok: err == nil, note: note})
 		return mergeDoneMsg{repo: info.Repo, number: info.Number, sha: sha, err: err}
 	}
-	t.ui.Confirm(text, cmd, nil)
+	t.busy = "merging"
+	t.ui.Confirm(text, cmd, func() { t.busy = "" })
 }
 
 // toggleMarked marks or unmarks a PR for the bulk merge.
@@ -359,6 +421,10 @@ func (t *prsTab) removeMerged(merged []housekeeping.PRWithChecks) {
 // requestBulkMerge confirms the marked PRs (skipping the blocked ones with
 // a note) and merges the allowed ones sequentially.
 func (t *prsTab) requestBulkMerge() {
+	if t.busy != "" {
+		t.ui.SetStatus("already "+t.busy, true)
+		return
+	}
 	var entries []housekeeping.PRWithChecks
 	var blocked []string
 	for _, e := range t.markedEntries() {
@@ -374,7 +440,7 @@ func (t *prsTab) requestBulkMerge() {
 	}
 
 	eng := t.ui.Eng
-	org := eng.GitHub().Cfg().Org
+	org := t.ui.Cfg.Org
 	lines := []string{fmt.Sprintf("Merge %d PR%s:", len(entries), plural(len(entries)))}
 	for _, e := range entries {
 		lines = append(lines, fmt.Sprintf("  • %s/%s#%d — %s", org, e.Info.Repo, e.Info.Number, e.Info.Title))
@@ -389,14 +455,20 @@ func (t *prsTab) requestBulkMerge() {
 		failed := 0
 		var notes []string
 		for _, e := range entries {
+			label := fmt.Sprintf("merge %s#%d", e.Info.Repo, e.Info.Number)
+			t.ui.Send(logActionMsg{label: label})
 			sha, err := eng.GitHub().MergePR(context.Background(), e.Info, ghserv.MergeOptions{SHA: e.Info.HeadSHA})
+			note := ""
 			if err != nil {
+				note = err.Error()
 				failed++
 				notes = append(notes, fmt.Sprintf("%s#%d: %v", e.Info.Repo, e.Info.Number, err))
+				t.ui.Send(logActionMsg{label: label, done: true, note: note})
 				continue
 			}
 			merged = append(merged, e)
 			notes = append(notes, fmt.Sprintf("%s/%s#%d (%s)", org, e.Info.Repo, e.Info.Number, housekeeping.ShortSHA(sha)))
+			t.ui.Send(logActionMsg{label: label, done: true, ok: true})
 		}
 		note := strings.Join(notes, ", ")
 		if failed > 0 {
@@ -404,7 +476,92 @@ func (t *prsTab) requestBulkMerge() {
 		}
 		return bulkMergeDoneMsg{merged: merged, failed: failed, note: note}
 	}
-	t.ui.Confirm(text, cmd, nil)
+	t.busy = "merging"
+	t.ui.Confirm(text, cmd, func() { t.busy = "" })
+}
+
+// restartTargets returns the marked PRs in list order or, when nothing is
+// marked, the PR under the cursor.
+func (t *prsTab) restartTargets() []housekeeping.PRWithChecks {
+	if marked := t.markedEntries(); len(marked) > 0 {
+		return marked
+	}
+	if e, ok := t.selected(); ok {
+		return []housekeeping.PRWithChecks{e}
+	}
+	return nil
+}
+
+// requestRestart re-runs the failed jobs of the pipelines of the restart
+// targets (marked PRs, or the PR under the cursor). PRs without failed runs
+// are reported but not touched.
+func (t *prsTab) requestRestart() {
+	if t.busy != "" {
+		t.ui.SetStatus("already "+t.busy, true)
+		return
+	}
+	entries := t.restartTargets()
+	if len(entries) == 0 {
+		return
+	}
+	eng := t.ui.Eng
+	org := t.ui.Cfg.Org
+	lines := []string{fmt.Sprintf("Restart the failed pipelines of %d PR%s:", len(entries), plural(len(entries)))}
+	for _, e := range entries {
+		lines = append(lines, fmt.Sprintf("  • %s/%s#%d — %s", org, e.Info.Repo, e.Info.Number, e.Info.Title))
+	}
+	text := strings.Join(lines, "\n")
+
+	cmd := func() tea.Msg {
+		var notes []string
+		restarted, failed, idle := 0, 0, 0
+		for _, e := range entries {
+			label := fmt.Sprintf("restart %s#%d", e.Info.Repo, e.Info.Number)
+			t.ui.Send(logActionMsg{label: label})
+			runs, err := eng.GitHub().WorkflowRunsFor(context.Background(), e.Info.Repo, e.Info.HeadSHA)
+			if err != nil {
+				failed++
+				notes = append(notes, fmt.Sprintf("%s#%d: %v", e.Info.Repo, e.Info.Number, err))
+				t.ui.Send(logActionMsg{label: label, done: true, note: err.Error()})
+				continue
+			}
+			n, prFailed := 0, 0
+			for _, run := range runs {
+				if !run.Failed() {
+					continue
+				}
+				if err := eng.GitHub().RerunFailedJobs(context.Background(), e.Info.Repo, run.ID); err != nil {
+					failed++
+					prFailed++
+					notes = append(notes, fmt.Sprintf("%s#%d %s: %v", e.Info.Repo, e.Info.Number, run.Name, err))
+					continue
+				}
+				restarted++
+				n++
+			}
+			switch {
+			case n == 0 && prFailed == 0:
+				idle++
+				t.ui.Send(logActionMsg{label: label, done: true, ok: true, note: "no failures"})
+			case prFailed > 0:
+				t.ui.Send(logActionMsg{label: label, done: true, note: "partly failed"})
+			default:
+				t.ui.Send(logActionMsg{label: label, done: true, ok: true, note: fmt.Sprintf("%d run%s", n, plural(n))})
+			}
+		}
+		note := fmt.Sprintf("restarted %d failed pipeline%s", restarted, plural(restarted))
+		if idle > 0 {
+			note += fmt.Sprintf(", %d PR%s without failures", idle, plural(idle))
+		}
+		if failed > 0 {
+			note = fmt.Sprintf("%s, %d failed: %s", note, failed, strings.Join(notes, "; "))
+		} else if restarted > 0 {
+			note += ": " + strings.Join(notes, ", ")
+		}
+		return restartDoneMsg{restarted: restarted, failed: failed, note: note}
+	}
+	t.busy = "restarting"
+	t.ui.Confirm(text, cmd, func() { t.busy = "" })
 }
 
 func (t *prsTab) View(width, height int) string {
@@ -424,15 +581,26 @@ func (t *prsTab) View(width, height int) string {
 		styleHeaderCell.Render(cell("REPO", 26)),
 		styleHeaderCell.Render(cell("#", 6)),
 		styleHeaderCell.Render(cell("TITLE", tw)),
-		styleHeaderCell.Render(cell("BASE", 20)),
 		styleHeaderCell.Render(cell("CHECKS", 18)),
 	)
 
-	// Build all lines (entry + its check details when expanded) and keep the
-	// selected entry inside the viewport.
+	// Build all lines (group header + entry + its check details when
+	// expanded) and keep the selected entry inside the viewport.
 	var lines []string
 	cursorLine := 0
+	lastBase := "\x00" // no entry can start with NUL
 	for i, e := range t.entries {
+		if e.Info.BaseRef != lastBase {
+			lastBase = e.Info.BaseRef
+			n := 0
+			for _, g := range t.entries {
+				if g.Info.BaseRef == e.Info.BaseRef {
+					n++
+				}
+			}
+			label := fmt.Sprintf("%s · %d %s", strings.ToUpper(e.Info.BaseRef), n, plural(n))
+			lines = append(lines, styleHeaderCell.Render(cell(label, width)))
+		}
 		expanded := t.expanded[entryKey(e.Info.Repo, e.Info.Number)]
 		marker := "  "
 		if i == t.cursor {
@@ -452,7 +620,6 @@ func (t *prsTab) View(width, height int) string {
 			cell(e.Info.Repo, 26),
 			cell(fmt.Sprintf("#%d", e.Info.Number), 6),
 			cell(e.Info.Title, tw),
-			styleDim.Render(cell(e.Info.BaseRef, 20)),
 			checksLabel(e.Checks),
 		))
 		if expanded {
@@ -483,7 +650,8 @@ func (t *prsTab) View(width, height int) string {
 }
 
 func titleWidth(width int) int {
-	w := width - 4 - 26 - 6 - 20 - 18 - 5
+	// marker/flag column, repo, number, checks and the four separators.
+	w := width - 4 - 26 - 6 - 18 - 4
 	if w < 10 {
 		w = 10
 	}

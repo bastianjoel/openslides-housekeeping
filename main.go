@@ -130,7 +130,10 @@ type checkCmd struct {
 }
 
 func (c checkCmd) Run(ac appCtx, cli *CLI) error {
-	ctx := ac.Ctx
+	// check is an explicit verification: read the mutable refs (branch
+	// lists, branch-keyed trees) from the API instead of answering from
+	// the disk cache, so a merge that just landed is visible immediately.
+	ctx := ghserv.FreshCtx(ac.Ctx)
 	eng, err := cli.engine(ctx)
 	if err != nil {
 		return err

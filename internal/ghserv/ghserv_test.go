@@ -16,7 +16,8 @@ import (
 
 // newTestService builds a Service whose API client talks to handler. The
 // handler sees request paths without the /api/v3 prefix the go-github
-// client adds.
+// client adds. The transport is observed, so tests can install a request
+// observer.
 func newTestService(t *testing.T, handler http.HandlerFunc) *Service {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -25,20 +26,24 @@ func newTestService(t *testing.T, handler http.HandlerFunc) *Service {
 	}))
 	t.Cleanup(srv.Close)
 
+	obs := &observedTransport{base: http.DefaultTransport}
 	client, err := github.NewClient(
 		github.WithAuthToken("t"),
 		github.WithEnterpriseURLs(srv.URL+"/", srv.URL+"/"),
+		github.WithTransport(obs),
 	)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &Service{
+	s := &Service{
 		client:      client,
 		cfg:         config.Default(),
 		cache:       cache.New("", false),
 		repoMethods: map[string]mergeMethods{},
 		branchCache: map[string]cachedBranches{},
 	}
+	obs.svc = s
+	return s
 }
 
 func TestUserLogin(t *testing.T) {

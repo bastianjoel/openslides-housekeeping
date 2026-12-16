@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"os/exec"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/go-github/v93/github"
@@ -24,9 +26,23 @@ type Service struct {
 	token  string
 	cache  *cache.Store
 
+	// mu guards the in-process caches: the TUI checks branches and PRs
+	// from several goroutines at once.
+	mu          sync.Mutex
 	repoMethods map[string]mergeMethods
 	branchCache map[string]cachedBranches
 	userLogin   string
+
+	// gatesMu guards gates, which serialize the fresh fetches of one cache
+	// key so concurrent reports of a sweep do not duplicate them.
+	gatesMu sync.Mutex
+	gates   map[string]*gate
+
+	// obsMu guards the request observer (TUI activity log) and nextRequestID
+	// numbers the observed requests.
+	obsMu         sync.Mutex
+	observerFn    func(RequestEvent)
+	nextRequestID atomic.Uint64
 }
 
 // cachedBranches is the in-process mirror of the branch cache with its
@@ -60,6 +76,11 @@ func New(ctx context.Context, cfg *config.Config) (*Service, error) {
 	}
 
 	var opts []github.ClientOptionsFunc
+	// The observed transport reports every request to the service's
+	// observer; svc is set once the Service exists (requests only flow
+	// after that).
+	obs := &observedTransport{base: http.DefaultTransport}
+	opts = append(opts, github.WithTransport(obs))
 	if token != "" {
 		opts = append(opts, github.WithAuthToken(token))
 	}
@@ -68,19 +89,21 @@ func New(ctx context.Context, cfg *config.Config) (*Service, error) {
 	if err != nil {
 		return nil, fmt.Errorf("create github client: %w", err)
 	}
-	return &Service{
+	obs.svc = &Service{
 		client:      client,
 		cfg:         cfg,
 		token:       token,
 		cache:       cache.New(cfg.CacheDir, !cfg.NoCache),
 		repoMethods: map[string]mergeMethods{},
 		branchCache: map[string]cachedBranches{},
-	}, nil
+	}
+	return obs.svc, nil
 }
 
 // NewWithClient creates a Service around a preconfigured go-github client
 // (used by tests and custom transports). The API token is unknown, so
-// Authenticated reports false.
+// Authenticated reports false. The client's transport cannot be observed
+// here, so no request events are reported.
 func NewWithClient(cfg *config.Config, client *github.Client) *Service {
 	return &Service{
 		client:      client,
@@ -102,23 +125,31 @@ func (s *Service) Authenticated() bool {
 // UserLogin returns the login of the authenticated user (cached). Fork
 // based update PRs need it to find and create the user's forks.
 func (s *Service) UserLogin(ctx context.Context) (string, error) {
-	if s.userLogin != "" {
-		return s.userLogin, nil
+	s.mu.Lock()
+	cached := s.userLogin
+	s.mu.Unlock()
+	if cached != "" {
+		return cached, nil
 	}
 	key := "user:login"
 	if data, ok := s.cache.Get(key, contentTTL); ok && len(data) > 0 {
+		s.mu.Lock()
 		s.userLogin = string(data)
+		s.mu.Unlock()
 		return s.userLogin, nil
 	}
 	user, resp, err := s.client.Users.Get(ctx, "")
 	if err != nil {
 		return "", handleResponse(resp, err, "get authenticated user")
 	}
-	s.userLogin = user.GetLogin()
-	if s.userLogin != "" {
-		s.cache.Put(key, []byte(s.userLogin))
+	login := user.GetLogin()
+	s.mu.Lock()
+	s.userLogin = login
+	s.mu.Unlock()
+	if login != "" {
+		s.cache.Put(key, []byte(login))
 	}
-	return s.userLogin, nil
+	return login, nil
 }
 
 // Cfg returns the configuration.

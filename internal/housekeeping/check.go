@@ -42,11 +42,10 @@ type BranchReport struct {
 	Branch    string
 	MainSHA   string
 	GoGitlink string // commit of lib/openslides-go on this branch
-	// GoBranchHead is the head of the openslides-go branch itself. It is
-	// the go alignment reference when the main repo does not carry the
-	// branch (and therefore has no gitlink): the majority pin of the
-	// services cannot serve as reference there, it would call every
-	// consistent set of lagging pins aligned.
+	// GoBranchHead is the head of the openslides-go branch itself. The
+	// update PRs of the services track this head, so it is the primary go
+	// alignment reference whenever the go repo carries the branch: a
+	// consistent set of lagging pins is still behind it.
 	GoBranchHead string
 	GoPins       []Pin
 	MetaPins     []Pin
@@ -128,7 +127,7 @@ func (e *Engine) Branches(ctx context.Context) ([]string, error) {
 		names = append(names, b)
 	}
 	sort.Slice(names, func(i, j int) bool {
-		return branchSortKey(names[i]) < branchSortKey(names[j])
+		return BranchSortKey(names[i]) < BranchSortKey(names[j])
 	})
 	return names, nil
 }
@@ -161,7 +160,9 @@ func (e *Engine) BranchLastCommit(ctx context.Context, branch string) (time.Time
 	return time.Time{}, "", fmt.Errorf("%w: branch %s in any repo of %s", ghserv.ErrNotFound, branch, e.cfg.Org)
 }
 
-func branchSortKey(branch string) string {
+// BranchSortKey orders branches with main first, then feature, stable and
+// staging branches, everything else last.
+func BranchSortKey(branch string) string {
 	switch {
 	case branch == "main":
 		return "0"
@@ -203,29 +204,33 @@ func (e *Engine) ScanRepos(ctx context.Context, refBranch string) ([]string, err
 }
 
 // Report checks the alignment of openslides-go and openslides-meta versions
-// across all submodules of the main repo at the given branch. The branch
-// does not need to exist in the main repo: feature branches may only exist
-// in some of the service repos. In that case the submodule set of main is
-// used to know which repos to look at, and every service repo is inspected
-// at the head of its own branch.
+// across all submodules of the main repo at the given branch. Every service
+// repo is inspected at the head of its own branch, so pins that moved after
+// the last submodule bump of the monorepo are visible; only when a service
+// repo does not carry the branch does the gitlink snapshot of the main repo
+// stand in for it. The branch does not need to exist in the main repo:
+// feature branches may only exist in some of the service repos, in which
+// case the submodule set of main tells which repos to look at.
 func (e *Engine) Report(ctx context.Context, branch string) (*BranchReport, error) {
 	report := &BranchReport{Branch: branch}
 
-	mainHasBranch, err := e.gh.HasBranch(ctx, e.cfg.MainRepo, branch)
-	if err != nil {
+	// One lookup decides both whether the main repo carries the branch and
+	// its head; HasBranch on top would list the branches twice.
+	mainHead, err := e.gh.BranchHead(ctx, e.cfg.MainRepo, branch)
+	mainHasBranch := err == nil
+	if err != nil && !errors.Is(err, ghserv.ErrNotFound) {
 		return nil, err
+	}
+	if !mainHasBranch {
+		report.Issues = append(report.Issues, fmt.Sprintf(
+			"branch %s does not exist in %s; comparing the feature branches of the service repos only",
+			branch, e.cfg.MainRepo))
 	}
 
 	subsRef := "main"
 	if mainHasBranch {
 		subsRef = branch
-		if head, err := e.gh.BranchHead(ctx, e.cfg.MainRepo, branch); err == nil {
-			report.MainSHA = head
-		}
-	} else {
-		report.Issues = append(report.Issues, fmt.Sprintf(
-			"branch %s does not exist in %s; comparing the feature branches of the service repos only",
-			branch, e.cfg.MainRepo))
+		report.MainSHA = mainHead
 	}
 
 	subs, err := e.gh.Submodules(ctx, e.cfg.MainRepo, subsRef)
@@ -233,28 +238,66 @@ func (e *Engine) Report(ctx context.Context, branch string) (*BranchReport, erro
 		return nil, err
 	}
 
-	// Determine the commit to inspect per submodule path.
+	// Determine the commit to inspect per submodule path: the head of the
+	// service repo's own branch. Inspecting the gitlink snapshots of the
+	// main repo alone would hide pins that moved in the service repos
+	// after the last submodule bump; the gitlink stands in only when the
+	// service repo does not carry the branch. The heads are fetched
+	// concurrently — a fresh check reads every one of them from the API.
+	paths := make([]string, 0, len(subs))
+	for path := range subs {
+		paths = append(paths, path)
+	}
+	sort.Strings(paths)
+
+	type headResult struct {
+		sha string
+		err error
+	}
+	heads := make([]headResult, len(paths))
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 8)
+	for i, path := range paths {
+		wg.Add(1)
+		go func(i int, path string) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			sha, err := e.gh.BranchHead(ctx, repoNameFromPath(path), branch)
+			heads[i] = headResult{sha: sha, err: err}
+		}(i, path)
+	}
+	wg.Wait()
+
 	type inspect struct {
 		path string
 		ref  string
 	}
 	var toInspect []inspect
-	for path := range subs {
-		if mainHasBranch {
-			toInspect = append(toInspect, inspect{path: path, ref: subs[path]})
-			continue
-		}
+	for i, path := range paths {
 		repo := repoNameFromPath(path)
-		head, err := e.gh.BranchHead(ctx, repo, branch)
-		if err != nil {
-			if errors.Is(err, ghserv.ErrNotFound) {
-				report.Issues = append(report.Issues, fmt.Sprintf("%s: branch %s does not exist", repo, branch))
-			} else {
-				report.Issues = append(report.Issues, fmt.Sprintf("%s: %v", repo, err))
-			}
-			continue
+		if repo == e.cfg.GoRepo && heads[i].err == nil {
+			report.GoBranchHead = heads[i].sha
 		}
-		toInspect = append(toInspect, inspect{path: path, ref: head})
+		switch {
+		case heads[i].err == nil:
+			toInspect = append(toInspect, inspect{path: path, ref: heads[i].sha})
+		case errors.Is(heads[i].err, ghserv.ErrNotFound) && mainHasBranch:
+			toInspect = append(toInspect, inspect{path: path, ref: subs[path]})
+		case errors.Is(heads[i].err, ghserv.ErrNotFound):
+			report.Issues = append(report.Issues, fmt.Sprintf("%s: branch %s does not exist", repo, branch))
+		default:
+			report.Issues = append(report.Issues, fmt.Sprintf("%s: %v", repo, heads[i].err))
+		}
+	}
+	if report.GoBranchHead == "" {
+		// The go repo carries the branch like any other service in
+		// practice; fetch its head separately only when it is not among
+		// the submodules. Its head is the primary go reference: the
+		// update PRs of the services track it.
+		if head, err := e.gh.BranchHead(ctx, e.cfg.GoRepo, branch); err == nil {
+			report.GoBranchHead = head
+		}
 	}
 
 	// Collect submodule commits concurrently.
@@ -264,8 +307,6 @@ func (e *Engine) Report(ctx context.Context, branch string) (*BranchReport, erro
 		err  error
 	}
 	results := make(chan result)
-	var wg sync.WaitGroup
-	sem := make(chan struct{}, 6)
 
 	for _, in := range toInspect {
 		wg.Add(1)
@@ -303,13 +344,6 @@ func (e *Engine) Report(ctx context.Context, branch string) (*BranchReport, erro
 	if mainHasBranch {
 		if sha, ok := subs[e.cfg.GoSubmodulePath]; ok {
 			report.GoGitlink = sha
-		}
-	}
-	if report.GoGitlink == "" {
-		// Without a gitlink the head of the openslides-go branch is the
-		// reference the go pins should match.
-		if head, err := e.gh.BranchHead(ctx, e.cfg.GoRepo, branch); err == nil {
-			report.GoBranchHead = head
 		}
 	}
 
@@ -429,51 +463,41 @@ func filterPins(pins []Pin, kind PinKind) []Pin {
 
 // evaluateAlignment computes the alignment state and targets of a report.
 func (e *Engine) evaluateAlignment(ctx context.Context, report *BranchReport) {
-	// Go alignment: all go pins must point to the same commit. The gitlink
-	// of lib/openslides-go on this branch is the reference target.
-	report.GoAligned = allPinsEqual(report.GoPins)
-	if !report.GoAligned {
+	// Go alignment: every go pin must match the alignment reference. The
+	// head of openslides-go@branch is the reference the update PRs track;
+	// the gitlink of lib/openslides-go on this branch stands in when the
+	// go repo does not carry the branch, and the majority pin is the last
+	// resort. A consistent set of lagging pins is therefore still behind.
+	ref, refLabel := "", ""
+	switch {
+	case report.GoBranchHead != "":
+		ref, refLabel = report.GoBranchHead, fmt.Sprintf("head of %s@%s", e.cfg.GoRepo, report.Branch)
+	case report.GoGitlink != "":
+		ref, refLabel = report.GoGitlink, fmt.Sprintf("gitlink of %s on %s@%s", e.cfg.GoRepo, e.cfg.MainRepo, report.Branch)
+	case len(report.GoPins) > 0:
+		ref, refLabel = majoritySHA(report.GoPins), "majority pin"
+	}
+	report.GoAligned = true
+	if ref != "" {
 		for _, group := range groupPins(report.GoPins) {
-			report.Issues = append(report.Issues, fmt.Sprintf(
-				"openslides-go diverges: %s pin %s",
-				strings.Join(group.services, ", "), ShortSHA(group.sha)))
-		}
-	}
-	if report.GoGitlink != "" && len(report.GoPins) > 0 {
-		gitlinkSHA := report.GoGitlink
-		mismatch := false
-		for _, p := range report.GoPins {
-			if !SHAEquals(p.SHA, gitlinkSHA) {
-				mismatch = true
-				break
+			if SHAEquals(group.sha, ref) {
+				continue
 			}
-		}
-		if mismatch {
+			report.GoAligned = false
 			report.Issues = append(report.Issues, fmt.Sprintf(
-				"services do not match lib/%s gitlink %s of this branch",
-				e.cfg.GoRepo, ShortSHA(gitlinkSHA)))
+				"openslides-go: %s pin %s instead of %s %s",
+				strings.Join(group.services, ", "), ShortSHA(group.sha), refLabel, ShortSHA(ref)))
 		}
 	}
-	if report.GoGitlink == "" && report.GoBranchHead != "" && len(report.GoPins) > 0 {
-		mismatch := false
-		for _, p := range report.GoPins {
-			if !SHAEquals(p.SHA, report.GoBranchHead) {
-				mismatch = true
-				break
-			}
-		}
-		if mismatch {
-			report.Issues = append(report.Issues, fmt.Sprintf(
-				"services do not match head of %s@%s %s",
-				e.cfg.GoRepo, report.Branch, ShortSHA(report.GoBranchHead)))
-		}
-	}
-	report.TargetGo = report.GoGitlink
-	if report.TargetGo == "" {
-		report.TargetGo = report.GoBranchHead
-	}
-	if report.TargetGo == "" && len(report.GoPins) > 0 {
-		report.TargetGo = majoritySHA(report.GoPins)
+	report.TargetGo = ref
+
+	// The monorepo gitlink lagging behind the branch head is expected
+	// between submodule bumps of the main repo: warn, do not fail.
+	if report.GoGitlink != "" && report.GoBranchHead != "" && !SHAEquals(report.GoGitlink, report.GoBranchHead) {
+		report.Warnings = append(report.Warnings, fmt.Sprintf(
+			"%s gitlink on %s@%s points to %s, head of %s@%s is %s",
+			e.cfg.GoRepo, e.cfg.MainRepo, report.Branch, ShortSHA(report.GoGitlink),
+			e.cfg.GoRepo, report.Branch, ShortSHA(report.GoBranchHead)))
 	}
 
 	// Meta alignment among the consumer repos. The meta pin of

@@ -192,7 +192,7 @@ func savePRSnapshot(eng *Engine, entries []PRWithChecks) {
 	eng.GitHub().Cache().Put("prs:snapshot", data)
 }
 
-// OpenUpdatePR is an open update PR without its check state.
+// OpenUpdatePR is an open update PR with its pipeline state.
 type OpenUpdatePR struct {
 	Repo   string
 	Number int
@@ -200,6 +200,10 @@ type OpenUpdatePR struct {
 	Kind      PinKind
 	URL       string
 	HeadOwner string
+	HeadSHA   string
+	// Checks is the pipeline state of the head commit; nil when the state
+	// could not be fetched.
+	Checks *ghserv.CheckSummary
 }
 
 // OpenUpdatePRsByBranch scans all repos (like CollectUpdatePRs) for open
@@ -238,9 +242,32 @@ func OpenUpdatePRsByBranch(ctx context.Context, eng *Engine, extraRepos []string
 				Kind:      kind,
 				URL:       pr.URL,
 				HeadOwner: pr.HeadOwner,
+				HeadSHA:   pr.HeadSHA,
 			})
 		}
 	}
+
+	// Fetch the pipeline state of every PR in flight so callers can tell
+	// whether the fix is green. Per-PR failures stay silent: the entry
+	// simply keeps no check state.
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 6)
+	for _, prs := range index {
+		for i := range prs {
+			wg.Add(1)
+			go func(pr *OpenUpdatePR) {
+				defer wg.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
+				summary, err := eng.GitHub().CheckSummaryFor(ctx, pr.Repo, pr.HeadSHA)
+				if err == nil {
+					pr.Checks = summary
+				}
+			}(&prs[i])
+		}
+	}
+	wg.Wait()
+
 	if len(errs) > 0 {
 		return index, errors.Join(errs...)
 	}

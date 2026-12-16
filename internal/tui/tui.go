@@ -14,6 +14,7 @@ import (
 
 	"github.com/OpenSlides/openslides-housekeeping/internal/askpass"
 	"github.com/OpenSlides/openslides-housekeeping/internal/config"
+	"github.com/OpenSlides/openslides-housekeeping/internal/ghserv"
 	"github.com/OpenSlides/openslides-housekeeping/internal/housekeeping"
 )
 
@@ -21,6 +22,9 @@ import (
 type UI struct {
 	Eng *housekeeping.Engine
 	Cfg *config.Config
+
+	// Log is the activity log behind the v-toggled terminal window.
+	Log *activityLog
 
 	// Send delivers a message to the program (set by Run).
 	Send func(tea.Msg)
@@ -99,12 +103,17 @@ type askpassPromptMsg struct {
 
 // Run starts the TUI.
 func Run(_ context.Context, eng *housekeeping.Engine) error {
-	ui := &UI{Eng: eng, Cfg: eng.GitHub().Cfg()}
+	ui := &UI{Eng: eng, Cfg: eng.GitHub().Cfg(), Log: newActivityLog()}
 	m := &Model{
 		ui:   ui,
 		st:   &rootState{},
 		tabs: []Tab{newPRsTab(ui), newAlignTab(ui), newSyncTab(ui)},
 	}
+
+	// Feed every GitHub API request into the activity log.
+	eng.GitHub().SetRequestObserver(func(ev ghserv.RequestEvent) {
+		ui.Send(logRequestMsg{ev: ev})
+	})
 
 	// Route SSH passphrase prompts from git subprocesses into the UI.
 	stopAskpass, err := askpass.Serve(func(prompt string) (string, error) {
@@ -166,6 +175,18 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case spinnerTickMsg:
 		m.st.spinnerIdx++
 		return m, spinnerTick()
+
+	case logRequestMsg:
+		m.ui.Log.addRequest(msg.ev)
+		return m, nil
+
+	case logActionMsg:
+		m.ui.Log.handleAction(msg)
+		return m, nil
+
+	case logInfoMsg:
+		m.ui.Log.addInfo(string(msg))
+		return m, nil
 	}
 
 	if key, ok := msg.(tea.KeyMsg); ok {
@@ -210,14 +231,33 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m.setActive((m.active + 1) % len(m.tabs))
 		case "shift+tab":
 			return m.setActive((m.active + len(m.tabs) - 1) % len(m.tabs))
+		case "v":
+			// The activity log is global: it shows the actions and API
+			// requests in flight from any tab. Verbose sync output follows
+			// the window.
+			m.ui.Log.open = !m.ui.Log.open
+			m.ui.Cfg.Verbose = m.ui.Log.open
+			return m, nil
 		}
 		return m.routeKey(key)
 	}
 
-	// Everything else goes to the active tab.
-	tab, cmd := m.tabs[m.active].Update(msg)
-	_ = tab
-	return m, cmd
+	// Everything else goes to every tab: background work of an inactive tab
+	// keeps its messages (each tab only knows its own message types), so
+	// loading flags clear and lists refresh even when the user switched
+	// panes while an action ran.
+	var cmds []tea.Cmd
+	for _, tab := range m.tabs {
+		updated, cmd := tab.Update(msg)
+		_ = updated
+		if cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+	}
+	if len(cmds) == 0 {
+		return m, nil
+	}
+	return m, tea.Batch(cmds...)
 }
 
 func (m Model) updateAskpass(key tea.KeyMsg) (tea.Model, tea.Cmd) {
@@ -304,7 +344,22 @@ func (m Model) View() string {
 	if contentHeight < 3 {
 		contentHeight = 3
 	}
-	content := m.tabs[m.active].View(m.width, contentHeight)
+
+	var content string
+	if m.ui.Log.open {
+		// The activity window takes the lower part of the content area.
+		paneH := m.ui.Log.paneHeight(contentHeight)
+		tabH := contentHeight - paneH - 1
+		if tabH < 1 {
+			tabH = 1
+		}
+		content = lipgloss.JoinVertical(lipgloss.Left,
+			m.tabs[m.active].View(m.width, tabH),
+			renderLogPane(m.ui.Log, m.width, paneH-2, m.st.spinnerIdx),
+		)
+	} else {
+		content = m.tabs[m.active].View(m.width, contentHeight)
+	}
 
 	if m.st.askpassPrompt != "" {
 		masked := strings.Repeat("•", len(m.st.askpassBuf))
@@ -317,7 +372,7 @@ func (m Model) View() string {
 	} else if m.st.help {
 		content = renderOverlay(m.width, contentHeight, content,
 			"Help — "+m.tabs[m.active].Name(),
-			m.tabs[m.active].Help()+"\n\nGlobal: 1/2/3 or tab: switch panes · ?: help · ctrl+c: quit\n\nany key closes this help")
+			m.tabs[m.active].Help()+"\n\nGlobal: 1/2/3 or tab: switch panes · v: activity log · ?: help · ctrl+c: quit\n\nany key closes this help")
 	}
 
 	return lipgloss.JoinVertical(lipgloss.Left, header, content, footer)
@@ -348,7 +403,7 @@ func (m Model) renderHeader() string {
 
 func (m Model) renderFooter() string {
 	spinner := ""
-	if m.tabs[m.active].SpinnerActive() {
+	if m.tabs[m.active].SpinnerActive() || (m.ui.Log.open && m.ui.Log.activeCount() > 0) {
 		frame := spinnerFrames[m.st.spinnerIdx%len(spinnerFrames)]
 		spinner = styleAccent.Render(frame + " ")
 	}

@@ -138,6 +138,8 @@ func TestOpenUpdatePRsByBranch(t *testing.T) {
 			   "user": {"login": "someone"},
 			   "html_url": "https://github.com/OpenSlides/OpenSlides/pull/9"}
 			]`)
+		case strings.Contains(r.URL.Path, "/check-runs"):
+			writeJSON(w, `{"check_runs": [{"name": "test", "status": "completed", "conclusion": "success"}]}`)
 		default:
 			t.Errorf("unexpected path %s", r.URL.Path)
 			w.WriteHeader(http.StatusNotFound)
@@ -154,6 +156,9 @@ func TestOpenUpdatePRsByBranch(t *testing.T) {
 	goPRs := index["main"]
 	if len(goPRs) != 1 || goPRs[0].Kind != PinGo || goPRs[0].Number != 42 || goPRs[0].HeadOwner != "bastianjoel" {
 		t.Errorf("unexpected go index entry: %+v", goPRs)
+	}
+	if goPRs[0].HeadSHA != "a" || goPRs[0].Checks == nil || goPRs[0].Checks.State != ghserv.CheckSuccess {
+		t.Errorf("missing head SHA or pipeline state: %+v", goPRs[0])
 	}
 	metaPRs := index["stable/4.3.x"]
 	if len(metaPRs) != 1 || metaPRs[0].Kind != PinMeta || metaPRs[0].Number != 7 {

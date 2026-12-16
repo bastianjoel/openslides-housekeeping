@@ -51,6 +51,24 @@ func checksLabel(summary *ghserv.CheckSummary) string {
 	}
 }
 
+// pipelineLabel is the compact check label for tight rows, like the pin
+// lines of the alignment tab: the state icon plus the interesting count.
+func pipelineLabel(summary *ghserv.CheckSummary) string {
+	if summary == nil {
+		return styleDim.Render("–")
+	}
+	switch summary.State {
+	case ghserv.CheckSuccess:
+		return styleOK.Render(fmt.Sprintf("✔ %d", summary.Passed))
+	case ghserv.CheckFailure:
+		return styleErr.Render(fmt.Sprintf("✘ %d/%d", summary.Failed, summary.Total))
+	case ghserv.CheckPending:
+		return styleWarn.Render(fmt.Sprintf("◐ %d", summary.Pending))
+	default:
+		return styleDim.Render("– none")
+	}
+}
+
 // checkDetailLines renders the per check breakdown of a PR head, ordered so
 // that still running and failed checks appear first.
 func checkDetailLines(summary *ghserv.CheckSummary, width int) []string {

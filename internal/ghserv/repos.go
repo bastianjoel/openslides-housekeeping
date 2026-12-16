@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"regexp"
+	"sync"
 	"time"
 
 	"github.com/google/go-github/v93/github"
@@ -33,6 +34,115 @@ func (s *Service) refCacheTTL() time.Duration {
 		return s.cfg.CacheTTL
 	}
 	return refTTL
+}
+
+// freshKey marks contexts whose mutable cache reads must miss. The value
+// is the sweep snapshot collecting the mutable responses fetched during
+// this one explicit action.
+type freshKey struct{}
+
+// snapshot collects the mutable responses (branch lists, trees, files)
+// fetched during one fresh sweep. Reports running in parallel share it —
+// checking all branches needs each repo's branch list once per sweep, not
+// once per branch — while a later FreshCtx starts a new snapshot and reads
+// the API again, so an explicit recheck always sees the current state.
+type snapshot struct {
+	// mu guards the maps: a sweep fetches different keys in parallel.
+	mu       sync.Mutex
+	branches map[string][]branchRef
+	trees    map[string][]TreeEntry
+	files    map[string][]byte
+}
+
+func (sn *snapshot) branch(key string) ([]branchRef, bool) {
+	sn.mu.Lock()
+	defer sn.mu.Unlock()
+	refs, ok := sn.branches[key]
+	return refs, ok
+}
+
+func (sn *snapshot) setBranch(key string, refs []branchRef) {
+	sn.mu.Lock()
+	sn.branches[key] = refs
+	sn.mu.Unlock()
+}
+
+func (sn *snapshot) tree(key string) ([]TreeEntry, bool) {
+	sn.mu.Lock()
+	defer sn.mu.Unlock()
+	entries, ok := sn.trees[key]
+	return entries, ok
+}
+
+func (sn *snapshot) setTree(key string, entries []TreeEntry) {
+	sn.mu.Lock()
+	sn.trees[key] = entries
+	sn.mu.Unlock()
+}
+
+func (sn *snapshot) file(key string) ([]byte, bool) {
+	sn.mu.Lock()
+	defer sn.mu.Unlock()
+	data, ok := sn.files[key]
+	return data, ok
+}
+
+func (sn *snapshot) setFile(key string, data []byte) {
+	sn.mu.Lock()
+	sn.files[key] = data
+	sn.mu.Unlock()
+}
+
+// FreshCtx returns a context that bypasses the mutable caches: branch
+// lists, trees and files at branch refs, and repo settings are read from
+// the API even when the disk cache holds a recent entry. Explicit user
+// actions (recheck, refresh, plan) use it, so they answer with the state
+// GitHub has right now instead of the state of up to one ref TTL ago.
+// Content addressed by a full commit SHA is immutable and stays cached.
+// FreshCtx on a context that is already fresh keeps the current sweep;
+// concurrent readers of one sweep share their fetches.
+func FreshCtx(ctx context.Context) context.Context {
+	if _, ok := ctx.Value(freshKey{}).(*snapshot); ok {
+		return ctx
+	}
+	return context.WithValue(ctx, freshKey{}, &snapshot{
+		branches: map[string][]branchRef{},
+		trees:    map[string][]TreeEntry{},
+		files:    map[string][]byte{},
+	})
+}
+
+// isFresh reports whether ctx was created with FreshCtx.
+func isFresh(ctx context.Context) bool {
+	_, ok := ctx.Value(freshKey{}).(*snapshot)
+	return ok
+}
+
+// snapshotOf returns the sweep snapshot of a fresh context.
+func snapshotOf(ctx context.Context) (*snapshot, bool) {
+	snap, ok := ctx.Value(freshKey{}).(*snapshot)
+	return snap, ok
+}
+
+// gate serializes the fetches of one cache key, so concurrent readers of a
+// sweep fetch a branch list or tree once instead of stampeding the API.
+type gate struct {
+	mu sync.Mutex
+}
+
+// gate returns the gate of a cache key, creating it on first use.
+func (s *Service) gate(key string) *gate {
+	s.gatesMu.Lock()
+	defer s.gatesMu.Unlock()
+	if s.gates == nil {
+		s.gates = map[string]*gate{}
+	}
+	g, ok := s.gates[key]
+	if !ok {
+		g = &gate{}
+		s.gates[key] = g
+	}
+	return g
 }
 
 // ttlForRef returns the cache lifetime for content at the given ref.
@@ -83,21 +193,42 @@ func (s *Service) BranchHead(ctx context.Context, repo, branch string) (string, 
 }
 
 // branchRefs returns branches with their SHAs, layered: in-process map
-// first, then the on-disk cache, then the API.
+// first, then the on-disk cache, then the API. A FreshCtx skips both cache
+// layers; within one sweep concurrent readers share a single API fetch per
+// repo (gate plus snapshot). The fetched result still refreshes both cache
+// layers, so background readers profit from an explicit recheck.
 func (s *Service) branchRefs(ctx context.Context, repo string) ([]branchRef, error) {
-	if c, ok := s.branchCache[repo]; ok && time.Since(c.at) < refTTL {
-		return c.refs, nil
-	}
-
-	key := "branches:" + s.cfg.Org + "/" + repo
-	if data, ok := s.cache.Get(key, s.refCacheTTL()); ok {
-		var refs []branchRef
-		if err := json.Unmarshal(data, &refs); err == nil {
-			s.branchCache[repo] = cachedBranches{refs: refs, at: time.Now()}
+	if !isFresh(ctx) {
+		if refs, ok := s.cachedBranchRefs(repo); ok {
 			return refs, nil
 		}
+		refs, err := s.fetchBranchRefs(ctx, repo)
+		if err != nil {
+			return nil, err
+		}
+		s.cacheBranches(repo, refs)
+		return refs, nil
 	}
 
+	snap, _ := snapshotOf(ctx)
+	key := "branches:" + s.cfg.Org + "/" + repo
+	g := s.gate(key)
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if refs, ok := snap.branch(key); ok {
+		return refs, nil
+	}
+	refs, err := s.fetchBranchRefs(ctx, repo)
+	if err != nil {
+		return nil, err
+	}
+	snap.setBranch(key, refs)
+	s.cacheBranches(repo, refs)
+	return refs, nil
+}
+
+// fetchBranchRefs reads the paginated branch list from the API.
+func (s *Service) fetchBranchRefs(ctx context.Context, repo string) ([]branchRef, error) {
 	var refs []branchRef
 	opts := &github.BranchListOptions{PerPage: 100}
 	for {
@@ -115,12 +246,38 @@ func (s *Service) branchRefs(ctx context.Context, repo string) ([]branchRef, err
 		}
 		opts.Page = resp.NextPage
 	}
-
-	s.branchCache[repo] = cachedBranches{refs: refs, at: time.Now()}
-	if data, err := json.Marshal(refs); err == nil {
-		s.cache.Put(key, data)
-	}
 	return refs, nil
+}
+
+// cachedBranchRefs returns the branch refs of a repo from the in-process or
+// on-disk cache, refreshing the in-process mirror on a disk hit.
+func (s *Service) cachedBranchRefs(repo string) ([]branchRef, bool) {
+	s.mu.Lock()
+	c, ok := s.branchCache[repo]
+	s.mu.Unlock()
+	if ok && time.Since(c.at) < refTTL {
+		return c.refs, true
+	}
+
+	key := "branches:" + s.cfg.Org + "/" + repo
+	if data, ok := s.cache.Get(key, s.refCacheTTL()); ok {
+		var refs []branchRef
+		if err := json.Unmarshal(data, &refs); err == nil {
+			s.cacheBranches(repo, refs)
+			return refs, true
+		}
+	}
+	return nil, false
+}
+
+// cacheBranches stores branch refs in both cache layers.
+func (s *Service) cacheBranches(repo string, refs []branchRef) {
+	s.mu.Lock()
+	s.branchCache[repo] = cachedBranches{refs: refs, at: time.Now()}
+	s.mu.Unlock()
+	if data, err := json.Marshal(refs); err == nil {
+		s.cache.Put("branches:"+s.cfg.Org+"/"+repo, data)
+	}
 }
 
 // EnsureFork makes sure the authenticated user has a fork of the given org
@@ -196,19 +353,42 @@ type TreeEntry struct {
 }
 
 // Tree returns the (recursive) tree of a repo at the given ref. Refs given
-// as a full commit SHA are immutable, so their trees are cached longer.
+// as a full commit SHA are immutable, so their trees are cached longer and
+// a FreshCtx still serves them from the cache; trees at mutable refs are
+// read from the API when the context is fresh, shared by the concurrent
+// readers of one sweep.
 func (s *Service) Tree(ctx context.Context, repo, ref string) ([]TreeEntry, error) {
 	key := "tree:" + s.cfg.Org + "/" + repo + "@" + ref
-	if data, ok := s.cache.Get(key, ttlForRef(ref)); ok {
-		var payload treeCachePayload
-		if err := json.Unmarshal(data, &payload); err == nil {
-			if payload.Truncated {
-				return nil, fmt.Errorf("tree of %s@%s is truncated; not supported", repo, short(ref))
+	if !isFresh(ctx) || fullSHARef.MatchString(ref) {
+		if data, ok := s.cache.Get(key, ttlForRef(ref)); ok {
+			var payload treeCachePayload
+			if err := json.Unmarshal(data, &payload); err == nil {
+				if payload.Truncated {
+					return nil, fmt.Errorf("tree of %s@%s is truncated; not supported", repo, short(ref))
+				}
+				return payload.Entries, nil
 			}
-			return payload.Entries, nil
 		}
+		return s.fetchTree(ctx, repo, ref, key)
 	}
 
+	snap, _ := snapshotOf(ctx)
+	g := s.gate(key)
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if entries, ok := snap.tree(key); ok {
+		return entries, nil
+	}
+	entries, err := s.fetchTree(ctx, repo, ref, key)
+	if err != nil {
+		return nil, err
+	}
+	snap.setTree(key, entries)
+	return entries, nil
+}
+
+// fetchTree reads the tree from the API and refreshes the disk cache.
+func (s *Service) fetchTree(ctx context.Context, repo, ref, key string) ([]TreeEntry, error) {
 	tree, resp, err := s.client.Git.GetTree(ctx, s.cfg.Org, repo, ref, true)
 	if err != nil {
 		return nil, handleResponse(resp, err, fmt.Sprintf("get tree %s@%s", repo, short(ref)))
@@ -248,13 +428,35 @@ func (s *Service) Submodules(ctx context.Context, repo, ref string) (map[string]
 	return subs, nil
 }
 
-// FileAt returns the content of a file at the given ref.
+// FileAt returns the content of a file at the given ref. Like Tree, a
+// FreshCtx bypasses the cache for mutable refs but keeps SHA-addressed
+// content, shared by the concurrent readers of one sweep.
 func (s *Service) FileAt(ctx context.Context, repo, ref, path string) ([]byte, error) {
 	key := "file:" + s.cfg.Org + "/" + repo + "@" + ref + ":" + path
-	if data, ok := s.cache.Get(key, ttlForRef(ref)); ok {
-		return data, nil
+	if !isFresh(ctx) || fullSHARef.MatchString(ref) {
+		if data, ok := s.cache.Get(key, ttlForRef(ref)); ok {
+			return data, nil
+		}
+		return s.fetchFile(ctx, repo, ref, path, key)
 	}
 
+	snap, _ := snapshotOf(ctx)
+	g := s.gate(key)
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if data, ok := snap.file(key); ok {
+		return data, nil
+	}
+	data, err := s.fetchFile(ctx, repo, ref, path, key)
+	if err != nil {
+		return nil, err
+	}
+	snap.setFile(key, data)
+	return data, nil
+}
+
+// fetchFile downloads the file from the API and refreshes the disk cache.
+func (s *Service) fetchFile(ctx context.Context, repo, ref, path, key string) ([]byte, error) {
 	rc, resp, err := s.client.Repositories.DownloadContents(ctx, s.cfg.Org, repo, path, &github.RepositoryContentGetOptions{Ref: ref})
 	if err != nil {
 		return nil, handleResponse(resp, err, fmt.Sprintf("download %s from %s@%s", path, repo, short(ref)))
@@ -278,17 +480,22 @@ type wireMethods struct {
 
 // RepoMethods returns which merge methods the repo allows.
 func (s *Service) RepoMethods(ctx context.Context, repo string) (mergeMethods, error) {
-	if m, ok := s.repoMethods[repo]; ok {
-		return m, nil
-	}
-
-	key := "repo:" + s.cfg.Org + "/" + repo
-	if data, ok := s.cache.Get(key, s.refCacheTTL()); ok {
-		var w wireMethods
-		if err := json.Unmarshal(data, &w); err == nil {
-			m := mergeMethods{merge: w.Merge, squash: w.Squash, rebase: w.Rebase}
-			s.repoMethods[repo] = m
+	if !isFresh(ctx) {
+		s.mu.Lock()
+		m, ok := s.repoMethods[repo]
+		s.mu.Unlock()
+		if ok {
 			return m, nil
+		}
+
+		key := "repo:" + s.cfg.Org + "/" + repo
+		if data, ok := s.cache.Get(key, s.refCacheTTL()); ok {
+			var w wireMethods
+			if err := json.Unmarshal(data, &w); err == nil {
+				m := mergeMethods{merge: w.Merge, squash: w.Squash, rebase: w.Rebase}
+				s.cacheRepoMethods(repo, m)
+				return m, nil
+			}
 		}
 	}
 
@@ -301,11 +508,18 @@ func (s *Service) RepoMethods(ctx context.Context, repo string) (mergeMethods, e
 		merge:  r.GetAllowMergeCommit(),
 		rebase: r.GetAllowRebaseMerge(),
 	}
-	s.repoMethods[repo] = m
+	s.cacheRepoMethods(repo, m)
 	if data, err := json.Marshal(wireMethods{Squash: m.squash, Merge: m.merge, Rebase: m.rebase}); err == nil {
-		s.cache.Put(key, data)
+		s.cache.Put("repo:"+s.cfg.Org+"/"+repo, data)
 	}
 	return m, nil
+}
+
+// cacheRepoMethods stores the merge methods in the in-process cache.
+func (s *Service) cacheRepoMethods(repo string, m mergeMethods) {
+	s.mu.Lock()
+	s.repoMethods[repo] = m
+	s.mu.Unlock()
 }
 
 // ResolveMergeMethod returns the merge method to use, falling back from the

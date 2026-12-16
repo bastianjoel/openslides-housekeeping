@@ -7,6 +7,7 @@ import (
 
 	"github.com/charmbracelet/bubbletea"
 
+	"github.com/OpenSlides/openslides-housekeeping/internal/ghserv"
 	"github.com/OpenSlides/openslides-housekeeping/internal/housekeeping"
 )
 
@@ -52,14 +53,22 @@ func (t *syncTab) Help() string {
 	if t.insert {
 		return "type: edit · tab/enter: next field · esc: done"
 	}
-	return "i: edit · j/k: field · p: plan · x: execute · d: dry-run(" + onOff(t.dryRun) + ") · c: combined(" + onOff(t.combined) + ") · v: verbose(" + onOff(t.ui.Cfg.Verbose) + ")"
+	return "i: edit · j/k: field · p: plan · x: execute · d: dry-run(" + onOff(t.dryRun) + ") · c: combined(" + onOff(t.combined) + ") · v: log(" + onOff(t.ui.Log.open) + ")"
 }
 
 func (t *syncTab) InterceptsKeys() bool { return t.insert }
 
 func (t *syncTab) ConsumesEsc() bool { return false }
 
-func (t *syncTab) InfoLabel() string { return "" }
+func (t *syncTab) InfoLabel() string {
+	switch {
+	case t.running:
+		return "sync running…"
+	case t.planLoading:
+		return "planning…"
+	}
+	return ""
+}
 
 func (t *syncTab) SpinnerActive() bool { return t.planLoading || t.running }
 
@@ -147,19 +156,25 @@ func (t *syncTab) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			t.combined = !t.combined
 			t.ui.SetStatus("combined go+meta PRs "+onOff(t.combined), false)
 			return nil, nil
-		case "v":
-			t.ui.Cfg.Verbose = !t.ui.Cfg.Verbose
-			t.ui.SetStatus("verbose logging "+onOff(t.ui.Cfg.Verbose), false)
-			return nil, nil
 		case "p":
 			if t.planLoading || t.running {
-				return nil, nil
+				return nil, nil // a plan or a run is already in flight
 			}
 			t.planLoading = true
 			req := t.request()
 			eng := t.ui.Eng
+			label := "plan " + req.Branch
+			t.ui.SetStatus("planning "+req.Branch+"…", false)
 			return nil, func() tea.Msg {
-				plan, err := eng.PlanSync(context.Background(), req, nil)
+				t.ui.Send(logActionMsg{label: label})
+				// Fresh: the plan drives PR creation and must see the
+				// current pins, not the cached ones.
+				plan, err := eng.PlanSync(ghserv.FreshCtx(context.Background()), req, nil)
+				note := ""
+				if err != nil {
+					note = err.Error()
+				}
+				t.ui.Send(logActionMsg{label: label, done: true, ok: err == nil, note: note})
 				return syncPlanMsg{plan: plan, err: err}
 			}
 		case "x":
@@ -176,6 +191,8 @@ func (t *syncTab) requestExecute() {
 		return
 	}
 	if t.planLoading || t.running {
+		// A sync is already running: never start a second one.
+		t.ui.SetStatus("sync already running", true)
 		return
 	}
 	req := t.request()
@@ -183,11 +200,19 @@ func (t *syncTab) requestExecute() {
 	eng := t.ui.Eng
 	dry := t.dryRun
 	actionable := len(plan.Actionable())
+	logLabel := "sync " + req.Branch
+	if dry {
+		logLabel += " (dry-run)"
+	}
+	// The flag goes up before the confirmation: while the dialog is open no
+	// second run can start, and declining takes the flag back down.
+	t.running = true
 	t.ui.Confirm(
 		fmt.Sprintf("%s branch %s (%d actionable of %d items, dry-run=%s)?",
 			map[bool]string{true: "Dry-run sync", false: "Execute sync"}[dry],
 			req.Branch, actionable, len(plan.Items), onOff(dry)),
 		func() tea.Msg {
+			t.ui.Send(logActionMsg{label: logLabel})
 			logs := make(chan string, 256)
 			go func() {
 				results, err := eng.ExecuteSync(context.Background(), plan, housekeeping.SyncOptions{
@@ -198,6 +223,20 @@ func (t *syncTab) requestExecute() {
 					},
 				})
 				close(logs)
+				note := ""
+				ok := err == nil
+				if err != nil {
+					note = err.Error()
+				} else {
+					doneCount := 0
+					for _, r := range results {
+						if r.OK {
+							doneCount++
+						}
+					}
+					note = fmt.Sprintf("%d/%d ok", doneCount, len(results))
+				}
+				t.ui.Send(logActionMsg{label: logLabel, done: true, ok: ok, note: note})
 				t.ui.Send(syncDoneMsg{results: results, err: err})
 			}()
 			// Pump the log channel as a one-shot command stream: each read
@@ -208,12 +247,13 @@ func (t *syncTab) requestExecute() {
 				if !ok {
 					return nil
 				}
-				t.ui.Send(func() tea.Msg { return syncLogMsg(line) })
+				t.ui.Send(syncLogMsg(line))
+				t.ui.Send(logInfoMsg(line))
 				return pump()
 			}
 			return pump()
 		},
-		nil,
+		func() { t.running = false },
 	)
 }
 

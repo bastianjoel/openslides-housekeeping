@@ -10,6 +10,7 @@ import (
 	"github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 
+	"github.com/OpenSlides/openslides-housekeeping/internal/ghserv"
 	"github.com/OpenSlides/openslides-housekeeping/internal/housekeeping"
 )
 
@@ -28,6 +29,14 @@ type alignTab struct {
 	planning   bool
 	syncing    bool
 	err        string
+
+	// marked holds pins the user selected for PR creation ("branch|service|
+	// kind"); p plans only those pins when the current branch has marks.
+	marked map[string]bool
+
+	// refreshGen guards the auto refresh tick against ticks left over from
+	// an earlier visit of the tab (messages only reach the active tab).
+	refreshGen int
 }
 
 func newAlignTab(ui *UI) *alignTab {
@@ -37,7 +46,13 @@ func newAlignTab(ui *UI) *alignTab {
 		checking:   map[string]bool{},
 		lastCommit: map[string]time.Time{},
 		prs:        map[string][]housekeeping.OpenUpdatePR{},
+		marked:     map[string]bool{},
 	}
+}
+
+// pinMarkKey identifies a pin inside the mark set.
+func pinMarkKey(branch string, service string, kind housekeeping.PinKind) string {
+	return branch + "|" + service + "|" + string(kind)
 }
 
 type alignBranchesMsg struct {
@@ -67,12 +82,14 @@ type alignPRsMsg struct {
 }
 
 // syncItemMsg carries the plan item(s) found for the pin(s) the user
-// wants to fix.
+// wants to fix. marked is the number of marked pins the plan was filtered
+// to (0 = the whole branch).
 type syncItemMsg struct {
 	branch string
 	repo   string
 	kind   housekeeping.PinKind
 	items  []housekeeping.SyncItem
+	marked int
 	err    error
 }
 
@@ -80,6 +97,7 @@ type syncItemMsg struct {
 type syncRunDoneMsg struct {
 	branch  string
 	label   string
+	marked  int
 	results []housekeeping.SyncResult
 	err     error
 }
@@ -87,9 +105,15 @@ type syncRunDoneMsg struct {
 func (t *alignTab) Name() string { return "Alignment" }
 
 func (t *alignTab) Help() string {
-	verbose := " · v: verbose(" + onOff(t.ui.Cfg.Verbose) + ")"
+	verbose := " · v: log(" + onOff(t.ui.Log.open) + ")"
 	if t.detail {
-		return "j/k: pin · o: open PR · p: PRs for all repos · c: recheck · esc: back" + verbose
+		if n := t.markedForBranch(t.SelectedBranch()); n > 0 {
+			return fmt.Sprintf("j/k: pin · space: unmark · x: clear %d marks · p: PRs for marked · o: open PR · c: recheck · esc: back", n) + verbose
+		}
+		return "j/k: pin · space: mark · o: open PR · p: PRs for all repos · c: recheck · esc: back" + verbose
+	}
+	if n := t.markedForBranch(t.SelectedBranch()); n > 0 {
+		return "j/k: branch · enter: pin details · o: open PR · p: PRs for " + fmt.Sprint(n) + " marked · c: recheck · a: check all" + verbose
 	}
 	return "j/k: branch · enter: pin details · o: open PR · p: all-repos PRs · c: recheck · a: check all" + verbose
 }
@@ -109,7 +133,23 @@ func (t *alignTab) SpinnerActive() bool {
 }
 
 func (t *alignTab) Init() tea.Cmd {
-	return loadBranches(t.ui)
+	return tea.Batch(loadBranches(t.ui), alignRefreshTick(t.refreshGen))
+}
+
+// reportRefreshEvery is how often the tab silently rechecks all branches
+// while it is the active one, so merged update PRs show up without pressing
+// c. The disk cache (15 min ref TTL) bounds the API load.
+const reportRefreshEvery = 5 * time.Minute
+
+// alignRefreshMsg rechecks the reports when it reaches the tab. The gen
+// must match the current visit: ticks scheduled by an earlier visit die on
+// another tab and must not resurrect a second refresh loop.
+type alignRefreshMsg struct{ gen int }
+
+func alignRefreshTick(gen int) tea.Cmd {
+	return tea.Tick(reportRefreshEvery, func(time.Time) tea.Msg {
+		return alignRefreshMsg{gen: gen}
+	})
 }
 
 func loadBranches(ui *UI) tea.Cmd {
@@ -122,15 +162,24 @@ func loadBranches(ui *UI) tea.Cmd {
 
 func (t *alignTab) OnEnter() tea.Cmd {
 	t.detail = false
+	t.refreshGen++
+	tick := alignRefreshTick(t.refreshGen)
 	if len(t.branches) == 0 && !t.loading {
 		t.loading = true
-		return loadBranches(t.ui)
+		return tea.Batch(loadBranches(t.ui), tick)
 	}
-	return nil
+	return tick
 }
 
-// InfoLabel shows check progress or the time of the last report.
+// InfoLabel shows check, plan or sync progress, or the time of the last
+// report.
 func (t *alignTab) InfoLabel() string {
+	switch {
+	case t.planning:
+		return "planning PRs…"
+	case t.syncing:
+		return "syncing…"
+	}
 	pending := 0
 	for _, c := range t.checking {
 		if c {
@@ -175,7 +224,8 @@ func (t *alignTab) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if t.cursor == "" && len(t.branches) > 0 {
 			t.cursor = t.branches[0]
 		}
-		t.checkAll()
+		// The first load is explicit: read the live state, not the cache.
+		t.checkAll(true)
 		t.fetchLastCommits()
 		t.fetchOpenPRs()
 		return nil, nil
@@ -203,6 +253,20 @@ func (t *alignTab) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return nil, nil
 
+	case alignRefreshMsg:
+		if msg.gen != t.refreshGen {
+			// Tick of an earlier visit; the current loop reschedules itself.
+			return nil, nil
+		}
+		if len(t.branches) > 0 && !t.SpinnerActive() {
+			// The silent tick stays on the cache to bound the API load;
+			// explicit rechecks (c, a, first load) bypass it.
+			t.checkAll(false)
+			t.fetchLastCommits()
+			t.fetchOpenPRs()
+		}
+		return nil, alignRefreshTick(msg.gen)
+
 	case syncItemMsg:
 		t.planning = false
 		if msg.err != nil {
@@ -211,7 +275,11 @@ func (t *alignTab) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		items := msg.items
 		if len(items) == 0 {
-			t.ui.SetStatus(fmt.Sprintf("%s: nothing to update on %s", msg.repo, msg.branch), false)
+			if msg.marked > 0 {
+				t.ui.SetStatus(fmt.Sprintf("none of the %d marked pin(s) needs an update on %s", msg.marked, msg.branch), false)
+			} else {
+				t.ui.SetStatus(fmt.Sprintf("%s: nothing to update on %s", msg.repo, msg.branch), false)
+			}
 			return nil, nil
 		}
 		if len(items) == 1 {
@@ -220,11 +288,12 @@ func (t *alignTab) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				t.ui.SetStatus(fmt.Sprintf("%s: %s", item.Repo, item.SkipReason), true)
 				return nil, nil
 			}
-			t.runPlan(item.Branch, fmt.Sprintf("%s (%s)", item.Repo, item.Kind),
+			t.runPlan(item.Branch, fmt.Sprintf("%s (%s)", item.Repo, item.Kind), msg.marked,
 				&housekeeping.SyncPlan{Branch: item.Branch, Items: []housekeeping.SyncItem{item}})
 			return nil, nil
 		}
-		// Bulk mode (p key): every item of the branch plan.
+		// Bulk mode (p key): every marked item, or every item of the branch
+		// plan when nothing is marked.
 		var names []string
 		for _, item := range items {
 			if item.Action == housekeeping.ActionSkip {
@@ -237,7 +306,7 @@ func (t *alignTab) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return nil, nil
 		}
 		plan := &housekeeping.SyncPlan{Branch: msg.branch, Items: items}
-		t.runPlan(msg.branch, strings.Join(names, ", "), plan)
+		t.runPlan(msg.branch, strings.Join(names, ", "), msg.marked, plan)
 		return nil, nil
 
 	case syncRunDoneMsg:
@@ -262,7 +331,11 @@ func (t *alignTab) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		} else {
 			t.ui.SetStatus(fmt.Sprintf("%s: %s", msg.label, note), true)
 		}
-		go t.runChecks([]string{msg.branch})
+		if msg.marked > 0 && ok > 0 {
+			// The marked pins have their PRs in flight: the marks are spent.
+			t.clearMarksForBranch(msg.branch)
+		}
+		go t.runChecks([]string{msg.branch}, true)
 		t.fetchOpenPRs()
 		return nil, nil
 
@@ -291,31 +364,55 @@ func (t *alignTab) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				t.detail = false
 			}
 			return nil, nil
+		case " ":
+			// Mark the pin under the cursor for selective PR creation.
+			if t.detail {
+				if pin, ok := t.selectedPin(); ok {
+					t.togglePinMarked(pin)
+				}
+			}
+			return nil, nil
+		case "x":
+			if n := len(t.marked); n > 0 {
+				t.marked = map[string]bool{}
+				t.ui.SetStatus(fmt.Sprintf("cleared %d mark(s)", n), false)
+			}
+			return nil, nil
 		case "o":
+			if t.planning || t.syncing {
+				return nil, nil // already working: no second plan/run
+			}
 			pin, ok := t.selectedPin()
 			if !ok {
 				t.ui.SetStatus("no pins to update on "+t.SelectedBranch(), true)
 				return nil, nil
 			}
 			t.planning = true
+			t.ui.SetStatus("planning PR for "+pin.Service+"…", false)
 			return nil, t.requestSinglePR(pin)
 		case "p":
+			if t.planning || t.syncing {
+				return nil, nil
+			}
 			if b := t.SelectedBranch(); b != "" {
 				t.planning = true
+				t.ui.SetStatus("planning PRs for "+b+"…", false)
 				return nil, t.requestBranchPlan(b)
 			}
 			return nil, nil
 		case "c":
-			if b := t.SelectedBranch(); b != "" {
-				return nil, t.checkBranch(b)
+			b := t.SelectedBranch()
+			if b == "" || t.checking[b] || t.planning || t.syncing {
+				return nil, nil // a check of this branch is already running
 			}
-			return nil, nil
-		case "v":
-			t.ui.Cfg.Verbose = !t.ui.Cfg.Verbose
-			t.ui.SetStatus("verbose logging "+onOff(t.ui.Cfg.Verbose), false)
-			return nil, nil
+			t.ui.SetStatus("checking "+b+"…", false)
+			return nil, t.checkBranch(b)
 		case "a", "r":
-			t.checkAll()
+			if t.SpinnerActive() {
+				return nil, nil // a sweep or an action is already running
+			}
+			t.ui.SetStatus("checking all branches…", false)
+			t.checkAll(true)
 			t.fetchLastCommits()
 			t.fetchOpenPRs()
 			return nil, nil
@@ -433,17 +530,54 @@ func (t *alignTab) movePin(delta int) tea.Cmd {
 	return nil
 }
 
+// markedForBranch counts the marks of one branch.
+func (t *alignTab) markedForBranch(branch string) int {
+	n := 0
+	for k := range t.marked {
+		if strings.HasPrefix(k, branch+"|") {
+			n++
+		}
+	}
+	return n
+}
+
+// clearMarksForBranch drops the marks of one branch (after a successful run
+// the marked pins have their PRs in flight, the marks are spent).
+func (t *alignTab) clearMarksForBranch(branch string) {
+	for k := range t.marked {
+		if strings.HasPrefix(k, branch+"|") {
+			delete(t.marked, k)
+		}
+	}
+}
+
+// togglePinMarked marks or unmarks the pin for selective PR creation.
+func (t *alignTab) togglePinMarked(pin housekeeping.Pin) {
+	k := pinMarkKey(t.SelectedBranch(), pin.Service, pin.Kind)
+	if t.marked[k] {
+		delete(t.marked, k)
+	} else {
+		t.marked[k] = true
+	}
+}
+
 // requestSinglePR plans the sync of the selected branch and returns the item
 // matching the pin (repo + kind), so the user can confirm opening a PR for
 // exactly this repository.
 func (t *alignTab) requestSinglePR(pin housekeeping.Pin) tea.Cmd {
 	branch := t.SelectedBranch()
 	eng := t.ui.Eng
+	label := "plan PR for " + pin.Service
 	return func() tea.Msg {
-		plan, err := eng.PlanSync(context.Background(), housekeeping.SyncRequest{Branch: branch}, nil)
+		t.ui.Send(logActionMsg{label: label})
+		// Fresh: a plan must not act on pins the cache has not caught up
+		// with, or it would offer PRs for updates that already landed.
+		plan, err := eng.PlanSync(ghserv.FreshCtx(context.Background()), housekeeping.SyncRequest{Branch: branch}, nil)
 		if err != nil {
+			t.ui.Send(logActionMsg{label: label, done: true, note: err.Error()})
 			return syncItemMsg{branch: branch, repo: pin.Service, err: err}
 		}
+		t.ui.Send(logActionMsg{label: label, done: true, ok: true})
 		for _, item := range plan.Items {
 			if item.Repo == pin.Service && item.Kind == pin.Kind {
 				return syncItemMsg{branch: branch, repo: pin.Service, kind: pin.Kind,
@@ -455,20 +589,53 @@ func (t *alignTab) requestSinglePR(pin housekeeping.Pin) tea.Cmd {
 }
 
 // requestBranchPlan plans the sync of the selected branch and offers every
-// actionable item at once (openslides-go update PRs for all repos).
+// actionable item at once (openslides-go update PRs for all repos). When the
+// branch has marked pins, only those are offered.
 func (t *alignTab) requestBranchPlan(branch string) tea.Cmd {
 	eng := t.ui.Eng
+	// Snapshot the marks: the plan runs in the background.
+	var marks map[string]bool
+	if n := t.markedForBranch(branch); n > 0 {
+		marks = map[string]bool{}
+		for k := range t.marked {
+			if strings.HasPrefix(k, branch+"|") {
+				marks[k] = true
+			}
+		}
+	}
+	markedCount := len(marks)
+	label := "plan " + branch
 	return func() tea.Msg {
-		plan, err := eng.PlanSync(context.Background(), housekeeping.SyncRequest{Branch: branch}, nil)
+		t.ui.Send(logActionMsg{label: label})
+		plan, err := eng.PlanSync(ghserv.FreshCtx(context.Background()), housekeeping.SyncRequest{Branch: branch}, nil)
 		if err != nil {
+			t.ui.Send(logActionMsg{label: label, done: true, note: err.Error()})
 			return syncItemMsg{branch: branch, err: err}
 		}
-		return syncItemMsg{branch: branch, repo: branch, items: plan.Actionable()}
+		t.ui.Send(logActionMsg{label: label, done: true, ok: true})
+		return syncItemMsg{branch: branch, repo: branch,
+			items:  filterPlanItems(plan.Actionable(), branch, marks),
+			marked: markedCount}
 	}
 }
 
+// filterPlanItems keeps only the items whose pin is marked (a nil marks map
+// keeps everything).
+func filterPlanItems(items []housekeeping.SyncItem, branch string, marks map[string]bool) []housekeeping.SyncItem {
+	if marks == nil {
+		return items
+	}
+	filtered := items[:0:0]
+	for _, item := range items {
+		if marks[pinMarkKey(branch, item.Repo, item.Kind)] {
+			filtered = append(filtered, item)
+		}
+	}
+	return filtered
+}
+
 // runPlan asks for confirmation and executes the plan.
-func (t *alignTab) runPlan(branch, label string, plan *housekeeping.SyncPlan) {
+func (t *alignTab) runPlan(branch, label string, marked int, plan *housekeeping.SyncPlan) {
 	eng := t.ui.Eng
 	verb := "create update PRs"
 	allUpdate := true
@@ -482,22 +649,42 @@ func (t *alignTab) runPlan(branch, label string, plan *housekeeping.SyncPlan) {
 		verb = "update the existing update PR branches"
 	}
 	text := fmt.Sprintf("%s on %s — %s?", verb, branch, label)
+	logLabel := "sync " + branch
 	run := func() tea.Msg {
+		t.ui.Send(logActionMsg{label: logLabel})
 		results, err := eng.ExecuteSync(context.Background(), plan, housekeeping.SyncOptions{
 			Verbose: t.ui.Cfg.Verbose,
+			Progress: func(format string, args ...any) {
+				t.ui.Send(logInfoMsg(fmt.Sprintf(format, args...)))
+			},
 		})
-		return syncRunDoneMsg{branch: branch, label: label, results: results, err: err}
+		note := ""
+		ok := err == nil
+		if err != nil {
+			note = err.Error()
+		} else {
+			done := 0
+			for _, r := range results {
+				if r.OK {
+					done++
+				}
+			}
+			note = fmt.Sprintf("%d/%d ok", done, len(results))
+		}
+		t.ui.Send(logActionMsg{label: logLabel, done: true, ok: ok, note: note})
+		return syncRunDoneMsg{branch: branch, label: label, marked: marked, results: results, err: err}
 	}
 	t.syncing = true
 	t.ui.Confirm(text, run, func() { t.syncing = false })
 }
 
-// checkAll marks every branch as checking and streams the reports.
-func (t *alignTab) checkAll() {
+// checkAll marks every branch as checking and streams the reports. A fresh
+// check reads the mutable refs from the API instead of the cache.
+func (t *alignTab) checkAll(fresh bool) {
 	for _, b := range t.branches {
 		t.checking[b] = true
 	}
-	go t.runChecks(t.branches)
+	go t.runChecks(t.branches, fresh)
 }
 
 // fetchLastCommits determines the head commit time of every branch so the
@@ -522,9 +709,9 @@ func (t *alignTab) fetchLastCommits() {
 	}()
 }
 
-// fetchOpenPRs loads which branches already have an open update PR, so the
-// pin details can show a clock instead of the failure mark. Failures keep
-// the previous index.
+// fetchOpenPRs loads which branches already have an open update PR (with
+// the pipeline state of each), so the pin details can show a clock and the
+// pipeline status of the fix in flight. Failures keep the previous index.
 func (t *alignTab) fetchOpenPRs() {
 	eng := t.ui.Eng
 	go func() {
@@ -545,17 +732,26 @@ func (t *alignTab) openPRFor(branch, service string, kind housekeeping.PinKind) 
 	return nil
 }
 
+// checkBranch rechecks a single branch immediately. The check is fresh:
+// the report must reflect the state GitHub has now, not the state of up
+// to one ref TTL ago (a merge that just landed has to show up).
 func (t *alignTab) checkBranch(branch string) tea.Cmd {
 	t.checking[branch] = true
-	go t.runChecks([]string{branch})
+	go t.runChecks([]string{branch}, true)
 	return nil
 }
 
 // runChecks computes reports with limited concurrency and sends each result
-// to the program.
-func (t *alignTab) runChecks(branches []string) {
+// to the program. A fresh run bypasses the mutable API caches; the fresh
+// context is shared by all branches of the run, so concurrent reports fetch
+// each branch list and tree only once per run.
+func (t *alignTab) runChecks(branches []string, fresh bool) {
 	eng := t.ui.Eng
-	sem := make(chan struct{}, 3)
+	ctx := context.Background()
+	if fresh {
+		ctx = ghserv.FreshCtx(ctx)
+	}
+	sem := make(chan struct{}, 6)
 	var wg sync.WaitGroup
 	for _, branch := range branches {
 		wg.Add(1)
@@ -563,7 +759,14 @@ func (t *alignTab) runChecks(branches []string) {
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			report, err := eng.Report(context.Background(), branch)
+			label := "check " + branch
+			t.ui.Send(logActionMsg{label: label})
+			report, err := eng.Report(ctx, branch)
+			note := ""
+			if err != nil {
+				note = err.Error()
+			}
+			t.ui.Send(logActionMsg{label: label, done: true, ok: err == nil, note: note})
 			t.ui.Send(alignReportMsg{branch: branch, report: report, err: err})
 		}(branch)
 	}
@@ -694,25 +897,16 @@ func (t *alignTab) renderDetail(branch string, width, height int) string {
 		sel = t.pinCursor
 	}
 
-	// Go section. The reference is the gitlink of lib/openslides-go; for
-	// branches the main repo does not carry it is the head of the
-	// openslides-go branch itself.
-	goRef, goRefLabel := report.GoGitlink, "gitlink"
-	if goRef == "" && report.GoBranchHead != "" {
-		goRef, goRefLabel = report.GoBranchHead, "branch head"
-	}
-	// Equal pins that disagree with the reference are not aligned.
-	goAligned := report.GoAligned
-	if report.TargetGo != "" {
-		for _, p := range report.GoPins {
-			if !housekeeping.SHAEquals(p.SHA, report.TargetGo) {
-				goAligned = false
-				break
-			}
-		}
+	// Go section. The reference is the head of the openslides-go branch
+	// (the update PRs track it); the gitlink of lib/openslides-go stands
+	// in when the go repo does not carry the branch. The engine already
+	// folds the target into GoAligned.
+	goRef, goRefLabel := report.GoBranchHead, "branch head"
+	if goRef == "" {
+		goRef, goRefLabel = report.GoGitlink, "gitlink"
 	}
 	b.WriteString(t.renderPinSection(branch, "openslides-go", goRef, goRefLabel, report.TargetGo,
-		report.GoPins, goAligned, sel, 0, width))
+		report.GoPins, report.GoAligned, sel, 0, width))
 	b.WriteString("\n")
 	b.WriteString(t.renderPinSection(branch, "openslides-meta", "", "", report.TargetMeta,
 		report.MetaPins, report.MetaAligned, sel, len(report.GoPins), width))
@@ -769,11 +963,15 @@ func (t *alignTab) renderPinSection(branch, title, reference, referenceLabel, ta
 		var pr *housekeeping.OpenUpdatePR
 		if !matches {
 			// An open update PR for this service means the fix is already
-			// in flight: show a clock with the PR number instead of ✗.
+			// in flight: show a clock with the PR number and its pipeline
+			// state instead of ✗.
 			pr = t.openPRFor(branch, pin.Service, pin.Kind)
 			if pr != nil {
 				mark = styleWarn.Render("◷")
 				suffix = " " + styleDim.Render(fmt.Sprintf("PR #%d", pr.Number))
+				if pr.Checks != nil {
+					suffix += " " + pipelineLabel(pr.Checks)
+				}
 			} else {
 				mark = styleErr.Render("✗")
 			}
@@ -785,8 +983,14 @@ func (t *alignTab) renderPinSection(branch, title, reference, referenceLabel, ta
 		if offset+i == sel {
 			prefix = styleCursor.Render("▸ ")
 		}
-		line := fmt.Sprintf("%s%s %s %s%s",
+		// Marked pins get a flag, like the marked PRs of the PRs tab.
+		flag := "  "
+		if t.marked[pinMarkKey(branch, pin.Service, pin.Kind)] {
+			flag = styleAccent.Render("● ")
+		}
+		line := fmt.Sprintf("%s%s%s %s %s%s",
 			prefix,
+			flag,
 			mark,
 			cell(pin.Service, nameWidth),
 			housekeeping.ShortSHA(pin.SHA),
