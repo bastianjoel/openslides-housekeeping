@@ -40,6 +40,13 @@ type UI struct {
 	OpenURL func(url string)
 }
 
+// browse opens a URL, tolerating an unwired OpenURL (test stubs).
+func (u *UI) browse(url string) {
+	if u.OpenURL != nil {
+		u.OpenURL(url)
+	}
+}
+
 // Tab is one pane of the TUI.
 type Tab interface {
 	Name() string

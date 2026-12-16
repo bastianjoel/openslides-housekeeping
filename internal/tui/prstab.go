@@ -240,7 +240,7 @@ func (t *prsTab) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return nil, t.reload()
 		case "o":
 			if e, ok := t.selected(); ok {
-				t.ui.OpenURL(e.Info.URL)
+				t.ui.browse(e.Info.URL)
 				t.ui.SetStatus("opened "+e.Info.URL, false)
 			}
 			return nil, nil

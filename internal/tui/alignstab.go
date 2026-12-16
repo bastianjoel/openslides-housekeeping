@@ -637,6 +637,9 @@ func filterPlanItems(items []housekeeping.SyncItem, branch string, marks map[str
 // runPlan asks for confirmation and executes the plan.
 func (t *alignTab) runPlan(branch, label string, marked int, plan *housekeeping.SyncPlan) {
 	eng := t.ui.Eng
+	// Snapshot the flag: the event loop toggles it (v) while the run is
+	// in flight, the command goroutine must not read shared state.
+	verbose := t.ui.Cfg.Verbose
 	verb := "create update PRs"
 	allUpdate := true
 	for _, item := range plan.Items {
@@ -653,7 +656,7 @@ func (t *alignTab) runPlan(branch, label string, marked int, plan *housekeeping.
 	run := func() tea.Msg {
 		t.ui.Send(logActionMsg{label: logLabel})
 		results, err := eng.ExecuteSync(context.Background(), plan, housekeeping.SyncOptions{
-			Verbose: t.ui.Cfg.Verbose,
+			Verbose: verbose,
 			Progress: func(format string, args ...any) {
 				t.ui.Send(logInfoMsg(fmt.Sprintf(format, args...)))
 			},

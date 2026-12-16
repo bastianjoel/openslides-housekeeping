@@ -199,6 +199,9 @@ func (t *syncTab) requestExecute() {
 	plan := t.plan
 	eng := t.ui.Eng
 	dry := t.dryRun
+	// Snapshot the flag: the event loop toggles it (v) while the run is
+	// in flight, the worker goroutine must not read shared state.
+	verbose := t.ui.Cfg.Verbose
 	actionable := len(plan.Actionable())
 	logLabel := "sync " + req.Branch
 	if dry {
@@ -217,7 +220,7 @@ func (t *syncTab) requestExecute() {
 			go func() {
 				results, err := eng.ExecuteSync(context.Background(), plan, housekeeping.SyncOptions{
 					DryRun:  dry,
-					Verbose: t.ui.Cfg.Verbose,
+					Verbose: verbose,
 					Progress: func(format string, args ...any) {
 						logs <- fmt.Sprintf(format, args...)
 					},

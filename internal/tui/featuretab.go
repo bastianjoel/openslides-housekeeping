@@ -73,12 +73,12 @@ func (t *featureTab) ConsumesEsc() bool { return false }
 
 func (t *featureTab) SpinnerActive() bool { return t.loading || t.running }
 
-func (t *featureTab) Init() tea.Cmd { return loadFeatureBranches(t.ui, true) }
+func (t *featureTab) Init() tea.Cmd { return loadFeatureBranches(t.ui) }
 
 func (t *featureTab) OnEnter() tea.Cmd {
 	if len(t.branches) == 0 && !t.loading {
 		t.loading = true
-		return loadFeatureBranches(t.ui, true)
+		return loadFeatureBranches(t.ui)
 	}
 	return nil
 }
@@ -96,16 +96,12 @@ func (t *featureTab) InfoLabel() string {
 	return "branches updated " + t.updated.Format("15:04:05")
 }
 
-func loadFeatureBranches(ui *UI, fresh bool) tea.Cmd {
+func loadFeatureBranches(ui *UI) tea.Cmd {
 	eng := ui.Eng
 	return func() tea.Msg {
-		ctx := context.Background()
-		if fresh {
-			// The list drives the update decisions: read the live branch
-			// state, not the cache.
-			ctx = ghserv.FreshCtx(ctx)
-		}
-		branches, err := eng.FeatureBranches(ctx)
+		// The list drives the update decisions: read the live branch
+		// state, not the cache.
+		branches, err := eng.FeatureBranches(ghserv.FreshCtx(context.Background()))
 		return featBranchesMsg{branches: branches, err: err}
 	}
 }
@@ -190,7 +186,7 @@ func (t *featureTab) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		t.ui.SetStatus(fmt.Sprintf("feature update done: %d/%d pushed", ok, len(msg.results)), ok == len(msg.results))
 		// The branches moved: refresh the list from the API.
 		t.loading = true
-		return nil, loadFeatureBranches(t.ui, true)
+		return nil, loadFeatureBranches(t.ui)
 
 	case featPushConfirmMsg:
 		if t.ui.ConfirmPending != nil && t.ui.ConfirmPending() {
@@ -230,7 +226,7 @@ func (t *featureTab) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return nil, nil
 			}
 			t.loading = true
-			return nil, loadFeatureBranches(t.ui, true)
+			return nil, loadFeatureBranches(t.ui)
 		case "x":
 			name := t.selectedBranch()
 			if name == "" {
@@ -274,16 +270,21 @@ func (t *featureTab) requestUpdate(branches []housekeeping.FeatureBranch) {
 	if len(names) > 1 {
 		t.runningWhat = fmt.Sprintf("%d branches", len(names))
 	}
+	// Snapshot the verbose flag here, on the event loop: the run command
+	// executes on a runtime goroutine, where the v key can flip it
+	// concurrently.
+	verbose := t.ui.Cfg.Verbose
 	t.ui.Confirm(text, func() tea.Msg {
-		return t.startUpdate(names)
+		return t.startUpdate(names, verbose)
 	}, func() {
 		t.running = false
 	})
 }
 
 // startUpdate runs the engine over the branches in the background and
-// streams its logs into the tab (same pump pattern as the sync tab).
-func (t *featureTab) startUpdate(branches []string) tea.Msg {
+// streams its logs into the tab (same pump pattern as the sync tab). The
+// verbose flag is snapshotted by the caller on the event loop.
+func (t *featureTab) startUpdate(branches []string, verbose bool) tea.Msg {
 	eng := t.ui.Eng
 	logLabel := "feature update " + branches[0]
 	if len(branches) > 1 {
@@ -297,7 +298,7 @@ func (t *featureTab) startUpdate(branches []string) tea.Msg {
 		okCount := 0
 		for _, branch := range branches {
 			res, err := eng.UpdateFeatureBranch(context.Background(), branch, housekeeping.FeatureUpdateOptions{
-				Verbose: t.ui.Cfg.Verbose,
+				Verbose: verbose,
 				Progress: func(format string, args ...any) {
 					logs <- fmt.Sprintf(format, args...)
 				},
@@ -350,7 +351,7 @@ func (t *featureTab) openLatestPR() {
 	}
 	for i := len(t.results) - 1; i >= 0; i-- {
 		if t.results[i].Branch == branch && t.results[i].PRURL != "" {
-			t.ui.OpenURL(t.results[i].PRURL)
+			t.ui.browse(t.results[i].PRURL)
 			return
 		}
 	}
